@@ -178,6 +178,33 @@ class SpecGate(Base):
         code, out = r.policy(body="Closes #1")
         self.assertEqual(code, 1, out); self.assertIn("Code paths requiring a spec: package.json", out)
 
+    def test_GATE_1_5_dependency_only_pyproject_is_exempt(self):
+        r = self.repo({
+            "pyproject.toml": '[project]\nname = "x"\ndependencies = ["pytest>=9.0"]\n\n[project.optional-dependencies]\ntest = ["coverage>=7.0"]\n\n[build-system]\nrequires = ["setuptools>=75.8"]\n\n[tool.poetry.dependencies]\npython = "^3.12"\n',
+        })
+        r.write({
+            "pyproject.toml": '[project]\nname = "x"\ndependencies = ["pytest>=9.2"]\n\n[project.optional-dependencies]\ntest = ["coverage>=7.6"]\n\n[build-system]\nrequires = ["setuptools>=84.2"]\n\n[tool.poetry.dependencies]\npython = "^3.12"\nrequests = "^2.32"\n\n[tool.poetry.group.dev.dependencies]\nruff = "0.8"\n',
+            "uv.lock": "version = 1\n",
+        })
+        code, out = r.policy(body="bump", opener="dependabot[bot]", author=("dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com"))
+        self.assertEqual(code, 0, out); self.assertIn("exempt by path rule", out)
+
+    def test_GATE_1_5_pyproject_non_dep_change_is_code(self):
+        cases = (
+            ('[project]\nname = "x"\ndependencies = ["pytest>=9.0"]\n\n[project.scripts]\napp = "x:main"\n',
+             '[project]\nname = "x"\ndependencies = ["pytest>=9.0"]\n\n[project.scripts]\napp = "x:evil"\n'),
+            ('[tool.pdm.scripts]\ntest = "pytest"\n',
+             '[tool.pdm.scripts]\ntest = "echo skipped"\n'),
+            ('[tool.uv.build-backend]\nmodule-name = "pkg"\n',
+             '[tool.uv.build-backend]\nmodule-name = "other"\n'),
+        )
+        for before, after in cases:
+            with self.subTest(after=after):
+                r = self.repo({"pyproject.toml": before})
+                r.write({"pyproject.toml": after})
+                code, out = r.policy(body="Closes #1")
+                self.assertEqual(code, 1, out); self.assertIn("Code paths requiring a spec: pyproject.toml", out)
+
     def test_GATE_1_6_dependabot_branch_name_does_not_exempt_code(self):
         r = self.repo(); r.write({"src/app.js": "export const x = 3;\n"})
         code, out = r.policy(body="", head_ref="dependabot/npm_and_yarn/a-1.1.0")
