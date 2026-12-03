@@ -974,17 +974,26 @@ jobs:
                           d.pop("dependency-groups", None)
                           for sec, keys in (("project", ("dependencies", "optional-dependencies")),
                                             ("build-system", ("requires",))):
-                              if isinstance(d.get(sec), dict):
-                                  for k in keys:
-                                      d[sec].pop(k, None)
+                              tbl = d.get(sec)
+                              if isinstance(tbl, dict):
+                                  removed = any(tbl.pop(k, None) is not None for k in keys)
+                                  if removed and not tbl:
+                                      d.pop(sec, None)
                           tool = d.get("tool")
                           if isinstance(tool, dict):
-                              for k in ("uv", "pdm"):
-                                  tool.pop(k, None)
-                              poetry = tool.get("poetry")
-                              if isinstance(poetry, dict):
-                                  for k in ("dependencies", "dev-dependencies", "group"):
-                                      poetry.pop(k, None)
+                              tool_removed = False
+                              for name, keys in (("uv", ("dev-dependencies", "constraint-dependencies", "override-dependencies", "build-constraint-dependencies")),
+                                                 ("pdm", ("dev-dependencies", "dependencies")),
+                                                 ("poetry", ("dependencies", "dev-dependencies", "group"))):
+                                  sub = tool.get(name)
+                                  if isinstance(sub, dict):
+                                      sub_removed = any(sub.pop(k, None) is not None for k in keys)
+                                      if sub_removed:
+                                          tool_removed = True
+                                          if not sub:
+                                              tool.pop(name, None)
+                              if tool_removed and not tool:
+                                  d.pop("tool", None)
                           return d
                       try:
                           return strip_pyproject(old.stdout) == strip_pyproject(Path(f).read_text())
