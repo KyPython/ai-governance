@@ -39,6 +39,11 @@ roles:
       - copilot-swe-agent[bot]
       - claude[bot]
       - grok-bot
+      - dependabot[bot]
+      - renovate[bot]
+      - Gemini Agent
+      - google-labs-jules[bot]
+      - antigravity
   approver:
     description: Ky reviews and merges by hand. Agents never merge (AGENTS.md rule). Not enforced by required approvals, because every agent PR appears as KyPython.
     identities:

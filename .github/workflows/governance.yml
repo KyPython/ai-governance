@@ -951,18 +951,46 @@ jobs:
               base = git("merge-base", os.environ.get("PR_BASE_SHA", ""), os.environ.get("PR_HEAD_SHA", "")).strip()
 
               def dependency_only_manifest(f):
-                  # package.json counts as non-code only when nothing but dependency keys changed.
-                  if not re.search(r"(^|/)package\.json$", f) or not base or not Path(f).is_file():
+                  # package.json and pyproject.toml count as non-code when only dependency specs changed.
+                  if not base or not Path(f).is_file():
                       return False
-                  old = subprocess.run(["git", "show", f"{base}:{f}"], capture_output=True, text=True)
-                  if old.returncode != 0:
-                      return False
-                  try:
-                      a, b = json.loads(old.stdout), json.loads(Path(f).read_text())
-                  except Exception:
-                      return False
-                  strip = lambda d: {k: v for k, v in d.items() if k not in DEP_KEYS}
-                  return strip(a) == strip(b)
+                  if re.search(r"(^|/)package\.json$", f):
+                      old = subprocess.run(["git", "show", f"{base}:{f}"], capture_output=True, text=True)
+                      if old.returncode != 0:
+                          return False
+                      try:
+                          a, b = json.loads(old.stdout), json.loads(Path(f).read_text())
+                      except Exception:
+                          return False
+                      strip = lambda d: {k: v for k, v in d.items() if k not in DEP_KEYS}
+                      return strip(a) == strip(b)
+                  if re.search(r"(^|/)pyproject\.toml$", f):
+                      import tomllib
+                      old = subprocess.run(["git", "show", f"{base}:{f}"], capture_output=True, text=True)
+                      if old.returncode != 0:
+                          return False
+                      def strip_pyproject(raw):
+                          d = tomllib.loads(raw)
+                          d.pop("dependency-groups", None)
+                          for sec, keys in (("project", ("dependencies", "optional-dependencies")),
+                                            ("build-system", ("requires",))):
+                              if isinstance(d.get(sec), dict):
+                                  for k in keys:
+                                      d[sec].pop(k, None)
+                          tool = d.get("tool")
+                          if isinstance(tool, dict):
+                              for k in ("uv", "pdm"):
+                                  tool.pop(k, None)
+                              poetry = tool.get("poetry")
+                              if isinstance(poetry, dict):
+                                  for k in ("dependencies", "dev-dependencies", "group"):
+                                      poetry.pop(k, None)
+                          return d
+                      try:
+                          return strip_pyproject(old.stdout) == strip_pyproject(Path(f).read_text())
+                      except Exception:
+                          return False
+                  return False
 
               def exempt(f):
                   return bool(DOC_RE.search(f) or META_RE.search(f) or CONFIG_RE.search(f) or LOCK_RE.search(f)
