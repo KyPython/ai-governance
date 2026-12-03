@@ -976,7 +976,7 @@ jobs:
                                             ("build-system", ("requires",))):
                               tbl = d.get(sec)
                               if isinstance(tbl, dict):
-                                  removed = any(tbl.pop(k, None) is not None for k in keys)
+                                  removed = any([tbl.pop(k, None) is not None for k in keys])
                                   if removed and not tbl:
                                       d.pop(sec, None)
                           tool = d.get("tool")
@@ -987,7 +987,7 @@ jobs:
                                                  ("poetry", ("dependencies", "dev-dependencies", "group"))):
                                   sub = tool.get(name)
                                   if isinstance(sub, dict):
-                                      sub_removed = any(sub.pop(k, None) is not None for k in keys)
+                                      sub_removed = any([sub.pop(k, None) is not None for k in keys])
                                       if sub_removed:
                                           tool_removed = True
                                           if not sub:

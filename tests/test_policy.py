@@ -180,10 +180,10 @@ class SpecGate(Base):
 
     def test_GATE_1_5_dependency_only_pyproject_is_exempt(self):
         r = self.repo({
-            "pyproject.toml": '[project]\nname = "x"\ndependencies = ["pytest>=9.0"]\n\n[build-system]\nrequires = ["setuptools>=75.8"]\n',
+            "pyproject.toml": '[project]\nname = "x"\ndependencies = ["pytest>=9.0"]\n\n[project.optional-dependencies]\ntest = ["coverage>=7.0"]\n\n[build-system]\nrequires = ["setuptools>=75.8"]\n\n[tool.poetry.dependencies]\npython = "^3.12"\n',
         })
         r.write({
-            "pyproject.toml": '[project]\nname = "x"\ndependencies = ["pytest>=9.2"]\n\n[build-system]\nrequires = ["setuptools>=84.2"]\n\n[tool.poetry.group.dev.dependencies]\nruff = "0.8"\n',
+            "pyproject.toml": '[project]\nname = "x"\ndependencies = ["pytest>=9.2"]\n\n[project.optional-dependencies]\ntest = ["coverage>=7.6"]\n\n[build-system]\nrequires = ["setuptools>=84.2"]\n\n[tool.poetry.dependencies]\npython = "^3.12"\nrequests = "^2.32"\n\n[tool.poetry.group.dev.dependencies]\nruff = "0.8"\n',
             "uv.lock": "version = 1\n",
         })
         code, out = r.policy(body="bump", opener="dependabot[bot]", author=("dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com"))
