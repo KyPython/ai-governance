@@ -20,6 +20,7 @@ import {
   parseYaml,
 } from "./classify.js";
 import { formatAnnotations, renderSummary } from "./summary.js";
+import { evaluateUiChangeFilter } from "./ui-change-filter.js";
 import { assessExemptFileChange } from "./waivers.js";
 
 export const A11Y_REVIEW_NAMESPACE = "ai-governance-a11y-review@v1";
@@ -718,9 +719,15 @@ function resolveClassificationState(options) {
 
   if (repoDir !== undefined && repoDir !== null) {
     const cls = classifyRepository({ repoDir, baseRef, headRef });
-    const normalizedChanged = Array.isArray(changedFiles)
-      ? changedFiles.map(normalizeRepoPath)
+    const hasExplicitChangedFiles = Object.hasOwn(options, "changedFiles") && changedFiles !== undefined;
+    const validExplicitArray = Array.isArray(changedFiles);
+    const rawChangedFiles = hasExplicitChangedFiles ? changedFiles : cls.changedFiles;
+    const normalizedChanged = hasExplicitChangedFiles
+      ? validExplicitArray
+        ? changedFiles.filter((f) => typeof f === "string").map(normalizeRepoPath)
+        : []
       : cls.changedFiles;
+    const changedFilesKnown = hasExplicitChangedFiles ? validExplicitArray : true;
     const exemptStatus = assessExemptFileChange({
       changedFiles: normalizedChanged,
       exemptChanged: exemptChanged !== undefined ? exemptChanged : cls.reasons?.includes("exempt-file-changed"),
@@ -741,8 +748,11 @@ function resolveClassificationState(options) {
       mode: cls.mode,
       valid: cls.valid,
       baseMode: cls.baseMode,
+      headConfig: Object.hasOwn(options, "config") && options.config !== undefined ? options.config : (cls.config ?? null),
       changedFiles: normalizedChanged,
-      changedFilesKnown: true,
+      rawChangedFiles,
+      changedFilesKnown,
+      invalidChangedFiles: hasExplicitChangedFiles && !validExplicitArray,
       addedFiles: cls.addedFiles ?? [],
       headCommit: cls.headCommit,
       baseCommit: cls.baseCommit,
@@ -756,8 +766,12 @@ function resolveClassificationState(options) {
 
   const normalizedMode = typeof mode === "string" ? mode.trim().toLowerCase() : "undeclared";
   const normalizedBaseMode = typeof baseMode === "string" ? baseMode.trim().toLowerCase() : "absent";
-  const normalizedChanged = Array.isArray(changedFiles)
-    ? changedFiles.map(normalizeRepoPath)
+  const hasExplicitChangedFiles =
+    Object.hasOwn(options, "changedFiles") && changedFiles !== undefined && changedFiles !== null;
+  const validExplicitArray = Array.isArray(changedFiles);
+  const rawChangedFiles = hasExplicitChangedFiles ? changedFiles : null;
+  const normalizedChanged = validExplicitArray
+    ? changedFiles.filter((f) => typeof f === "string").map(normalizeRepoPath)
     : null;
   const exemptStatus = assessExemptFileChange({
     changedFiles: normalizedChanged,
@@ -781,8 +795,11 @@ function resolveClassificationState(options) {
     mode: normalizedMode,
     valid: normalizedMode === "ui:true" || normalizedMode === "ui:false",
     baseMode: normalizedBaseMode,
+    headConfig: Object.hasOwn(options, "config") && options.config !== undefined ? options.config : null,
     changedFiles: normalizedChanged ?? [],
-    changedFilesKnown: normalizedChanged !== null,
+    rawChangedFiles,
+    changedFilesKnown: validExplicitArray,
+    invalidChangedFiles: hasExplicitChangedFiles && !validExplicitArray,
     addedFiles: [],
     headCommit: null,
     baseCommit: null,
@@ -796,11 +813,12 @@ function resolveClassificationState(options) {
 
 /**
  * Resolve `U-2` UI-change detection via explicit `uiChanged`, `uiChangeResult`,
- * or injected `uiChangeDetector`, without embedding unapproved `U-2` path globs.
+ * injected `uiChangeDetector`, or the default `evaluateUiChangeFilter` when
+ * `changedFiles` status is known (preserving fail-closed behavior when omitted).
  *
  * @param {Record<string, unknown>} options
  * @param {ReturnType<typeof resolveClassificationState>} cls
- * @returns {{ known: boolean, uiChanged: boolean | undefined, matchedFiles: string[], error: string | null }}
+ * @returns {{ known: boolean, invalidInput?: boolean, uiChanged: boolean | undefined, matchedFiles: string[], error: string | null }}
  */
 function resolveUiChangeSignal(options, cls) {
   const { uiChanged = undefined, uiChangeResult = undefined, uiChangeDetector = undefined } = options;
@@ -811,6 +829,7 @@ function resolveUiChangeSignal(options, cls) {
   if (uiChanged !== undefined) {
     return {
       known: false,
+      invalidInput: true,
       uiChanged: undefined,
       matchedFiles: [],
       error: "uiChanged must be a boolean when provided",
@@ -821,6 +840,7 @@ function resolveUiChangeSignal(options, cls) {
     if (!isPlainObject(uiChangeResult) || typeof uiChangeResult.uiChanged !== "boolean") {
       return {
         known: false,
+        invalidInput: true,
         uiChanged: undefined,
         matchedFiles: [],
         error: "uiChangeResult must be an object with boolean 'uiChanged'",
@@ -852,6 +872,7 @@ function resolveUiChangeSignal(options, cls) {
       }
       return {
         known: false,
+        invalidInput: true,
         uiChanged: undefined,
         matchedFiles: [],
         error: "uiChangeDetector returned invalid result (expected boolean or { uiChanged: boolean })",
@@ -859,6 +880,7 @@ function resolveUiChangeSignal(options, cls) {
     } catch (err) {
       return {
         known: false,
+        invalidInput: true,
         uiChanged: undefined,
         matchedFiles: [],
         error: `uiChangeDetector failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -866,29 +888,63 @@ function resolveUiChangeSignal(options, cls) {
     }
   }
 
+  if (cls.invalidChangedFiles) {
+    return {
+      known: false,
+      invalidInput: true,
+      uiChanged: undefined,
+      matchedFiles: [],
+      error: "changedFiles must be an array of repository-relative file strings",
+    };
+  }
+
+  if (!cls.changedFilesKnown) {
+    return {
+      known: false,
+      invalidInput: false,
+      uiChanged: undefined,
+      matchedFiles: [],
+      error:
+        cls.mode === "ui:false"
+          ? "Changed files status is unknown for ui:false evaluation (pass repoDir, changedFiles, uiChanged, or uiChangeResult)"
+          : "UI-change filter result omitted for ui:true repository (pass repoDir, changedFiles, uiChanged, uiChangeResult, or uiChangeDetector)",
+    };
+  }
+
+  const filterRes = evaluateUiChangeFilter({
+    changedFiles: cls.rawChangedFiles,
+    config: cls.headConfig,
+    urls: options.urls ?? null,
+    uiPaths: options.uiPaths ?? null,
+    extraGlobs: options.extraGlobs ?? null,
+  });
+
+  if (!filterRes.ok || filterRes.unknown === true) {
+    return {
+      known: false,
+      invalidInput: true,
+      uiChanged: undefined,
+      matchedFiles: [],
+      error: filterRes.error || "UI-change filter failed closed",
+    };
+  }
+
   if (cls.mode === "ui:false") {
-    if (!cls.changedFilesKnown) {
-      return {
-        known: false,
-        uiChanged: undefined,
-        matchedFiles: [],
-        error: "Changed files status is unknown for ui:false evaluation (pass repoDir, changedFiles, uiChanged, or uiChangeResult)",
-      };
-    }
     const driftHits = detectWebServingDrift(cls.changedFiles);
+    const matchedFiles = [...new Set([...driftHits, ...filterRes.matchedFiles])];
     return {
       known: true,
-      uiChanged: driftHits.length > 0,
-      matchedFiles: driftHits,
+      uiChanged: matchedFiles.length > 0,
+      matchedFiles,
       error: null,
     };
   }
 
   return {
-    known: false,
-    uiChanged: undefined,
-    matchedFiles: [],
-    error: "UI-change filter result omitted for ui:true repository (pass uiChanged, uiChangeResult, or uiChangeDetector)",
+    known: true,
+    uiChanged: filterRes.uiChanged,
+    matchedFiles: filterRes.matchedFiles,
+    error: null,
   };
 }
 
@@ -2237,8 +2293,8 @@ export function evaluateManualCheck(options = {}) {
     });
   }
 
-  // Fail closed when UI-change / changed-files signal is omitted for ui:true or ui:false without governance trigger.
-  if (!uiSignal.known && !governanceTriggered) {
+  // Fail closed when UI-change / changed-files signal is omitted or invalid.
+  if (!uiSignal.known && (!governanceTriggered || uiSignal.invalidInput)) {
     return finalizeOutcome({
       ok: false,
       status: "BLOCKED",
@@ -2248,7 +2304,7 @@ export function evaluateManualCheck(options = {}) {
       required: true,
       requiresReview: true,
       reason: uiSignal.error || "UI change status is unknown; failing closed.",
-      remediation: "Supply repoDir, changedFiles, or explicit --ui-changed / uiChangeResult / uiChangeDetector until Task 31 U-2 filter is approved.",
+      remediation: "Supply repoDir, valid changedFiles, or explicit --ui-changed / uiChangeResult / uiChangeDetector.",
       mode: cls.mode,
       baseMode: cls.baseMode,
       repository,
@@ -2864,6 +2920,15 @@ function parseCliArgs(argv) {
         break;
       case "--changed-files-json":
         opts.evalOptions.changedFiles = parseStringArrayJsonArg(needValue(), flagName);
+        break;
+      case "--ui-paths-json":
+        opts.evalOptions.uiPaths = parseStringArrayJsonArg(needValue(), flagName);
+        break;
+      case "--extra-globs-json":
+        opts.evalOptions.extraGlobs = parseStringArrayJsonArg(needValue(), flagName);
+        break;
+      case "--urls-json":
+        opts.evalOptions.urls = parseStringArrayJsonArg(needValue(), flagName);
         break;
       case "--mode":
         opts.evalOptions.mode = needValue();
