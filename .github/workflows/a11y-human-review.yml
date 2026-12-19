@@ -1,0 +1,218 @@
+# §7 manual-verification Check Run reporter (specs/accessibility-enforcement, Task 32).
+# Executes zero PR code: gate scripts come only from the default branch, and the PR head
+# is fetched as git objects for classification but never checked out or executed.
+name: A11y Human Review
+
+on:
+  workflow_run:
+    workflows: ["Accessibility"]
+    types: [completed]
+  pull_request_review:
+    types: [submitted, dismissed, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  # The job must not be named `a11y-human-review`: on pull_request_review its own check run
+  # lands on the PR head and would shadow the posted Check Run context.
+  reporter:
+    name: human-review reporter
+    if: >-
+      github.event_name == 'pull_request_review' ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: read
+    env:
+      A11Y_CHECK_NAME: a11y-human-review
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Resolve PR and current head SHA
+        id: pr
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REVIEW_PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          RUN_HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          skip() {
+            echo "::notice::a11y-human-review not evaluated: $1"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          if [ "$EVENT_NAME" = "pull_request_review" ]; then
+            pr="$REVIEW_PR_NUMBER"
+          else
+            pr="$RUN_PR_NUMBER"
+            if [ -z "$pr" ] && [ -n "$RUN_HEAD_OWNER" ] && [ -n "$RUN_HEAD_BRANCH" ]; then
+              pr="$(gh api -X GET "repos/${REPO}/pulls" -f state=open -f "head=${RUN_HEAD_OWNER}:${RUN_HEAD_BRANCH}" -f per_page=100 \
+                | jq -r --arg repo "$RUN_HEAD_REPO" '[.[] | select(.head.repo.full_name == $repo)][0].number // empty')"
+            fi
+          fi
+          [[ "$pr" =~ ^[1-9][0-9]*$ ]] || skip "no open pull request resolved for this event"
+
+          pr_json="$(gh api "repos/${REPO}/pulls/${pr}")"
+          state="$(jq -r '.state // empty' <<<"$pr_json")"
+          head_sha="$(jq -r '.head.sha // empty' <<<"$pr_json")"
+          base_ref="$(jq -r '.base.ref // empty' <<<"$pr_json")"
+          pr_author="$(jq -r '.user.login // empty' <<<"$pr_json")"
+          [ "$state" = "open" ] || skip "PR #${pr} is not open"
+          [ "$base_ref" = "$DEFAULT_BRANCH" ] || skip "PR #${pr} does not target the default branch"
+          if ! [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::PR #${pr} head SHA could not be resolved" >&2
+            exit 1
+          fi
+          {
+            echo "skip=false"
+            echo "number=${pr}"
+            echo "head_sha=${head_sha}"
+            echo "base_ref=${base_ref}"
+            echo "author=${pr_author}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Mark check run blocking while evaluating
+        id: start
+        if: steps.pr.outputs.skip == 'false'
+        env:
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          check_run_id="$(jq -n --arg name "$A11Y_CHECK_NAME" --arg sha "$HEAD_SHA" '{
+              name: $name,
+              head_sha: $sha,
+              status: "in_progress",
+              output: {
+                title: ($name + ": evaluating"),
+                summary: "Re-evaluating owner evidence for this head SHA. The check stays blocking until evaluation completes."
+              }
+            }' | gh api -X POST "repos/${REPO}/check-runs" --input - | jq -r '.id // empty')"
+          if ! [[ "$check_run_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::Unable to create the ${A11Y_CHECK_NAME} check run" >&2
+            exit 1
+          fi
+          echo "check_run_id=${check_run_id}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out trusted gate scripts (default branch)
+        if: steps.pr.outputs.skip == 'false'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Set up Node.js
+        if: steps.pr.outputs.skip == 'false'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Fetch base and PR head objects (no checkout)
+        if: steps.pr.outputs.skip == 'false'
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+        run: |
+          set -euo pipefail
+          pr_git="${RUNNER_TEMP}/pr-git"
+          git init -q "$pr_git"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            git -C "$pr_git" fetch --no-tags --quiet "${SERVER_URL}/${REPO}.git" \
+              "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" \
+              "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head"
+          fetched="$(git -C "$pr_git" rev-parse --verify 'refs/remotes/pr/head^{commit}')"
+          if [ "$fetched" != "$HEAD_SHA" ]; then
+            echo "::error::PR head moved during evaluation (${HEAD_SHA} -> ${fetched}); failing closed until the next reevaluation" >&2
+            exit 1
+          fi
+
+      - name: Fetch current PR reviews
+        if: steps.pr.outputs.skip == 'false'
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/reviews?per_page=100" \
+            | jq -s 'add // []' > "${RUNNER_TEMP}/reviews.json"
+
+      - name: Evaluate manual verification evidence
+        id: evaluate
+        if: steps.pr.outputs.skip == 'false'
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+          PR_AUTHOR: ${{ steps.pr.outputs.author }}
+          ACTOR: ${{ github.actor }}
+        # No --gate-dir / --allowed-signers: no owner key is enrolled on main until OSA B1
+        # closes, so owner evidence resolves to UNVERIFIABLE_APPROVER (A11Y-7.5).
+        run: |
+          set -uo pipefail
+          if node "${GITHUB_WORKSPACE}/trusted/scripts/accessibility/manual-check.js" \
+            --repo-dir "${RUNNER_TEMP}/pr-git" \
+            --base-ref "$BASE_REF" \
+            --head-ref "$HEAD_SHA" \
+            --repository "$REPO" \
+            --pr "$PR_NUMBER" \
+            --head-sha "$HEAD_SHA" \
+            --pr-author "$PR_AUTHOR" \
+            --actor "$ACTOR" \
+            --reviews-file "${RUNNER_TEMP}/reviews.json" \
+            --github-output "$GITHUB_OUTPUT" \
+            --step-summary "$GITHUB_STEP_SUMMARY"; then
+            status=0
+          else
+            status=$?
+          fi
+          echo "exit_code=${status}" >> "$GITHUB_OUTPUT"
+
+      - name: Complete check run
+        if: always() && steps.start.outputs.check_run_id != ''
+        env:
+          CHECK_RUN_ID: ${{ steps.start.outputs.check_run_id }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          EXIT_CODE: ${{ steps.evaluate.outputs.exit_code }}
+          RESULT_OK: ${{ steps.evaluate.outputs.ok }}
+          RESULT_CONCLUSION: ${{ steps.evaluate.outputs.conclusion }}
+          RESULT_HEAD_SHA: ${{ steps.evaluate.outputs.head_sha }}
+          CHECK_RUN_JSON: ${{ steps.evaluate.outputs.check_run_json }}
+        run: |
+          set -euo pipefail
+          result='{}'
+          if [ -n "${CHECK_RUN_JSON:-}" ] && jq -e 'type == "object"' >/dev/null 2>&1 <<<"$CHECK_RUN_JSON"; then
+            result="$CHECK_RUN_JSON"
+          fi
+          conclusion="action_required"
+          if [ "${EXIT_CODE:-}" = "0" ] && [ "${RESULT_OK:-}" = "true" ] \
+            && [ "${RESULT_CONCLUSION:-}" = "success" ] && [ "${RESULT_HEAD_SHA:-}" = "$HEAD_SHA" ]; then
+            conclusion="success"
+          fi
+          jq -n --arg name "$A11Y_CHECK_NAME" --arg sha "$HEAD_SHA" --arg conclusion "$conclusion" --argjson result "$result" '{
+              name: $name,
+              head_sha: $sha,
+              status: "completed",
+              conclusion: $conclusion,
+              output: {
+                title: (($result.output.title // ($name + ": UNVERIFIED")) | tostring | .[0:255]),
+                summary: (($result.output.summary // "manual-check.js produced no verdict for this head SHA; failing closed as UNVERIFIED.") | tostring | .[0:60000]),
+                text: (($result.output.text // "") | tostring | .[0:60000])
+              }
+            }' | gh api -X PATCH "repos/${REPO}/check-runs/${CHECK_RUN_ID}" --input - > /dev/null
+          if [ "$result" = '{}' ]; then
+            echo "::error::manual-check.js produced no verdict; ${A11Y_CHECK_NAME} left blocking (UNVERIFIED)" >&2
+            exit 1
+          fi
