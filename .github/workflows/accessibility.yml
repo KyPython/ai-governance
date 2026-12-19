@@ -27,6 +27,6 @@ jobs:
       contents: read
       checks: write
       pull-requests: write
-    uses: KyLamportLogic/buildlogic-governance/.github/workflows/diff-hygiene.reusable.yml@24efd08e5228824fb928e1155de8c1dcffeafe7b # main
+    uses: KyLamportLogic/buildlogic-governance/.github/workflows/diff-hygiene.reusable.yml@043a0756399eb59a8f5e030ef482dd25e4648f1d # main
     with:
       governance-ref: c9edd8f567bc8c800f4a3bb92b032ffedfc52329
