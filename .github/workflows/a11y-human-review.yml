@@ -4,7 +4,7 @@
 name: A11y Human Review
 
 on:
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers] spec Task 32 requires workflow_run; this workflow checks out only the default branch and never runs PR code
     workflows: ["Accessibility"]
     types: [completed]
   pull_request_review:
