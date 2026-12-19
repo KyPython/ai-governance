@@ -1001,8 +1001,60 @@ jobs:
                           return False
                   return False
 
+              # OD-3 (A11Y-1.3, A11Y-1.4): only a first, schema-valid, command-free `ui: false` root `.a11y.yml`
+              # takes the lighter review path. Edits to an existing declaration, `ui: true -> false` downgrades,
+              # build/preview commands, anything outside the strict subset below, and `.a11y-exempt.yml` stay code.
+              def a11y_no_ui_declaration(text):
+                  doc = {}
+                  lines = text.splitlines()
+                  if lines and lines[0].rstrip() == "---":
+                      lines = lines[1:]
+                  for line in lines:
+                      if not line.strip() or re.match(r"\s*#", line):
+                          continue
+                      m = re.fullmatch(r"([a-z_]+):[ \t]+(.*?)[ \t]*", line)
+                      if not m or m.group(1) in doc:
+                          return False
+                      key, raw = m.groups()
+                      q = re.fullmatch(r"(?:\"([^\"\\]*)\"|'([^']*)')(?:[ \t]+#.*)?", raw)
+                      if q:
+                          doc[key] = ("str", q.group(1) if q.group(1) is not None else q.group(2))
+                          continue
+                      raw = re.sub(r"[ \t]+#.*$", "", raw)
+                      if not raw or raw[0] in "-?:,[]{}#&*!|>'\"%@`" or ": " in raw or raw.endswith(":"):
+                          return False
+                      if raw == "false":
+                          doc[key] = ("bool", False)
+                      elif re.fullmatch(r"(?i)null|~|true|false|yes|no|on|off|y|n|[-+]?(\d[\d_]*(\.\d*)?|\.\d+)([eE][-+]?\d+)?|[-+]?\.(inf|nan)|0x[0-9a-f]+|0o[0-7]+", raw):
+                          return False
+                      else:
+                          doc[key] = ("str", raw)
+                  return (set(doc) == {"ui", "rationale"} and doc["ui"] == ("bool", False)
+                          and doc["rationale"][0] == "str" and bool(doc["rationale"][1].strip()))
+
+              def first_no_ui_declaration(f):
+                  head = os.environ.get("PR_HEAD_SHA", "")
+                  if f != ".a11y.yml" or not base or not head:
+                      return False
+                  for rev in (base, os.environ.get("PR_BASE_SHA", "")):
+                      if not rev or subprocess.run(["git", "cat-file", "-e", f"{rev}^{{commit}}"], capture_output=True).returncode != 0:
+                          return False
+                      if subprocess.run(["git", "cat-file", "-e", f"{rev}:{f}"], capture_output=True).returncode == 0:
+                          return False
+                  if f"A\t{f}" not in git("diff", "--name-status", "--diff-filter=ACDMR", f"{base}..{head}").splitlines():
+                      return False
+                  if not re.fullmatch(r"100644 blob [0-9a-f]+\t" + re.escape(f), git("ls-tree", head, "--", f).strip()):
+                      return False
+                  blob = subprocess.run(["git", "show", f"{head}:{f}"], capture_output=True, text=True)
+                  return blob.returncode == 0 and a11y_no_ui_declaration(blob.stdout)
+
+              od3_first = ".a11y.yml" in changed and first_no_ui_declaration(".a11y.yml")
+              if od3_first:
+                  warn("OD-3 (A11Y-1.3): `.a11y.yml` is a first, command-free `ui: false` declaration and takes the lighter review path; owner review notice: Ky must review the declared rationale before merging.")
+
               def exempt(f):
                   return bool(DOC_RE.search(f) or META_RE.search(f) or CONFIG_RE.search(f) or LOCK_RE.search(f)
+                              or (f == ".a11y.yml" and od3_first)
                               or re.search(r"(^|/)requirements[\w.-]*\.txt$", f) or dependency_only_manifest(f)
                               or (os.environ.get("REPO") == "KyPython/ai-governance" and f in ("roles.yml", "delegations.yml")))
 
