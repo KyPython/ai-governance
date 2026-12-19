@@ -18,6 +18,7 @@ set -euo pipefail
 GOV_REPO="KyPython/ai-governance"
 BRANCH="governance/enforce-ai-governance"
 CHECK="ai-governance / verdict"
+HUMAN_REVIEW="a11y-human-review"   # Check Run posted from workflow_run / pull_request_review, not pull_request
 ACTIONS_APP_ID=15368   # GitHub Actions app
 TOKEN="${GITHUB_TOKEN:-}"
 [ -n "$TOKEN" ] || { echo "Set GITHUB_TOKEN" >&2; exit 2; }
@@ -56,9 +57,9 @@ if [ "$MODE" = protect ]; then
   # that actually ran on a PR + "ai-governance / verdict"; strict up-to-date; conversation
   # resolution; linear history; no force-push/deletion; enforce on admins; 0 approvals
   # (checks are the gate, Ky merges). Only applied once the verdict has run successfully.
-  REPO="$REPO" BRANCH="$BRANCH" CHECK="$CHECK" APP="$ACTIONS_APP_ID" DEFAULT_BRANCH="$DEFAULT_BRANCH" DRY_RUN="${DRY_RUN:-0}" python3 - <<'PY2'
+  REPO="$REPO" BRANCH="$BRANCH" CHECK="$CHECK" HUMAN_REVIEW="$HUMAN_REVIEW" APP="$ACTIONS_APP_ID" DEFAULT_BRANCH="$DEFAULT_BRANCH" DRY_RUN="${DRY_RUN:-0}" python3 - <<'PY2'
 import json, os, re, sys, urllib.request, urllib.error, urllib.parse
-T=os.environ["TOKEN"]; R=os.environ["REPO"]; CHECK=os.environ["CHECK"]; APP=int(os.environ["APP"]); DB=os.environ["DEFAULT_BRANCH"]
+T=os.environ["TOKEN"]; R=os.environ["REPO"]; CHECK=os.environ["CHECK"]; HUMAN=os.environ["HUMAN_REVIEW"]; APP=int(os.environ["APP"]); DB=os.environ["DEFAULT_BRANCH"]
 def api(method, path, body=None, raw=False):
     req=urllib.request.Request("https://api.github.com"+path, method=method, data=json.dumps(body).encode() if body is not None else None,
         headers={"Authorization":"token "+T,"Accept":"application/vnd.github.raw" if raw else "application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"})
@@ -83,9 +84,9 @@ def path_filtered(path):
     if path not in wf_text:
         s,t=api("GET",f"/repos/{R}/contents/{path}?ref={sha}",raw=True); wf_text[path]=t if s==200 else ""
     return bool(re.search(r"^\s*(paths|paths-ignore|branches-ignore)\s*:", wf_text[path], re.M))
-req, skipped = {CHECK}, []
+req, skipped, kept = {CHECK}, [], []
 for c in runs:
-    if c["name"]==CHECK: continue
+    if c["name"] in (CHECK, HUMAN): continue
     w=suite.get((c.get("check_suite") or {}).get("id"))
     if not w: skipped.append(f"{c['name']} (no workflow run)"); continue
     if w["path"].endswith("/ai-governance.yml") or w["path"].endswith("/self-test.yml"): continue
@@ -97,7 +98,9 @@ for c in runs:
 s,prot=api("GET",f"/repos/{R}/branches/{DB}/protection")
 if s==200:
     for c in (prot.get("required_status_checks") or {}).get("checks",[]):
-        if c["context"] not in req: skipped.append(f"{c['context']} (previously required, did not run on PR - dropped)")
+        if c["context"]==HUMAN:  # A11Y-3.1: keep the configured human-review Check Run even though it never runs on pull_request
+            req.add(HUMAN); kept.append(f"{HUMAN} (configured; reported via workflow_run / pull_request_review)")
+        elif c["context"] not in req: skipped.append(f"{c['context']} (previously required, did not run on PR - dropped)")
 elif s==403:
     print(f"NOT PROTECTED: HTTP 403 {prot.get('message') if isinstance(prot,dict) else prot}", file=sys.stderr); sys.exit(4)
 _,repo=api("GET",f"/repos/{R}")
@@ -108,6 +111,7 @@ body={"required_status_checks":{"strict":True,"checks":[{"context":c,"app_id":AP
       "restrictions":None,"required_linear_history":linear,"allow_force_pushes":False,"allow_deletions":False,
       "required_conversation_resolution":True,"block_creations":False,"lock_branch":False}
 print(f"{R}@{DB}: required checks = {sorted(req)}")
+for x in kept: print(f"  kept: {x}")
 for x in skipped: print(f"  not required: {x}")
 if not linear: print("  linear history NOT required: repo allows neither squash nor rebase merges")
 if os.environ.get("DRY_RUN")=="1":
@@ -184,6 +188,8 @@ if [ -d .systems-thinking/contracts ]; then
 JSON
 fi
 git add -A
+# A11Y-9.1: diff-hygiene reads the PR scope from "## Files touched"; list exactly what this commit changes.
+FILES_TOUCHED=$(git -c core.quotepath=off diff --cached --name-only --no-renames | sed "s/.*/- \`&\`/")
 git commit -q -m "ci(governance): enforce shared AI governance gate"
 gitc push -q origin "$BRANCH"
 PR_BODY="Opts this repo into the shared AI governance gate from [$GOV_REPO](https://github.com/$GOV_REPO) (pinned to \`$GOV_SHA\`).
@@ -195,7 +201,11 @@ PR_BODY="Opts this repo into the shared AI governance gate from [$GOV_REPO](http
 
 Systems thinking: event = AI agents open PRs here; pattern = governance lived only in LamportLogic; structure = no shared, versioned gate; intervention = SHA-pinned reusable gate + required checks; leading indicator = every PR shows \`$CHECK\`; transfer = same opt-in for every repo.
 
-Once \`$CHECK\` has passed, the default branch is protected: PR required, this repo's CI + \`$CHECK\` required, strict, linear history, conversation resolution, no force-push/deletion, enforce on admins. Ky merges."
+Once \`$CHECK\` has passed, the default branch is protected: PR required, this repo's CI + \`$CHECK\` required, strict, linear history, conversation resolution, no force-push/deletion, enforce on admins. Ky merges.
+
+## Files touched
+
+$FILES_TOUCHED"
 BODY=$(python3 -c 'import json,sys; print(json.dumps({"title":"ci(governance): enforce shared AI governance gate","head":sys.argv[1],"base":sys.argv[2],"body":sys.argv[3]}))' "$BRANCH" "$DEFAULT_BRANCH" "$PR_BODY")
 URL=$(api POST "/repos/$REPO/pulls" "$BODY" | jget 'd.get("html_url") or d')
 echo "Opened PR: $URL"
