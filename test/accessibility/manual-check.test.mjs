@@ -429,6 +429,50 @@ test("A11Y-7.4: ui:false touching web-serving files triggers manual review inste
   }
 });
 
+test("A11Y-7.3 / A11Y-7.4: default U-2 filter wiring passes repository mode (ui:true fails closed on unmatched files; ui:false keeps backend N/A)", () => {
+  const base = { repository: "KyPython/ai-governance", pr: 205, headSha: "d".repeat(40) };
+
+  // ui:false: backend/CLI files matching zero UI-change filter paths stay N/A
+  const uiFalseBackend = evaluateManualCheck({
+    ...base,
+    mode: "ui:false",
+    baseMode: "ui:false",
+    changedFiles: ["server.js", "src/index.ts", "package.json", "scripts/tool.py"],
+  });
+  assert.equal(uiFalseBackend.status, "NOT_APPLICABLE");
+  assert.equal(uiFalseBackend.conclusion, "success");
+
+  // ui:false: positive UI matches (public/**, and case-variant front-end files caught by
+  // the web-serving drift union) still require review
+  for (const file of ["public/robots.txt", "Public/Index.HTML", "docs/index.html"]) {
+    const res = evaluateManualCheck({
+      ...base,
+      mode: "ui:false",
+      baseMode: "ui:false",
+      changedFiles: [file],
+    });
+    assert.equal(res.requiresReview, true, `Expected review for ${file} in ui:false`);
+    assert.notEqual(res.status, "NOT_APPLICABLE");
+  }
+
+  // ui:true: the same backend files fail closed into review
+  const uiTrueBackend = evaluateManualCheck({
+    ...base,
+    mode: "ui:true",
+    baseMode: "ui:true",
+    changedFiles: ["server.js", "docs/guide.md"],
+  });
+  assert.equal(uiTrueBackend.requiresReview, true);
+  assert.equal(uiTrueBackend.code, "UNVERIFIABLE_APPROVER");
+
+  // Whitespace-padded or over-long paths fail closed rather than being trimmed
+  for (const changedFiles of [["docs/guide.md "], ["a".repeat(1025)]]) {
+    const res = evaluateManualCheck({ ...base, mode: "ui:true", baseMode: "ui:true", changedFiles });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, "UI_CHANGE_STATUS_UNKNOWN");
+  }
+});
+
 // --- Slice 2: Pinned Signer Custody & UNVERIFIABLE_APPROVER Fail-Closed (A11Y-7.2, A11Y-7.5) ---
 
 test("A11Y-7.5 / A11Y-7.2: missing, comments-only, malformed, or unconfigured allowed_signers fails closed as UNVERIFIABLE_APPROVER", () => {

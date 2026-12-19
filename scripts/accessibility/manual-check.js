@@ -913,6 +913,7 @@ function resolveUiChangeSignal(options, cls) {
 
   const filterRes = evaluateUiChangeFilter({
     changedFiles: cls.rawChangedFiles,
+    mode: cls.mode === "ui:false" ? "ui:false" : "ui:true",
     config: cls.headConfig,
     urls: options.urls ?? null,
     uiPaths: options.uiPaths ?? null,
