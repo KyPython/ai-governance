@@ -12,15 +12,15 @@ const A11Y_DIR = path.join(REPO_ROOT, "scripts", "accessibility");
 const PKG_PATH = path.join(A11Y_DIR, "package.json");
 const LOCK_PATH = path.join(A11Y_DIR, "package-lock.json");
 const DEPENDABOT_PATH = path.join(REPO_ROOT, ".github", "dependabot.yml");
+const NPMRC_PATH = path.join(A11Y_DIR, ".npmrc");
+const BROWSER_PINS_PATH = path.join(A11Y_DIR, "browser-pins.json");
 
 const EXACT_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 const SHA512_INTEGRITY_RE = /^sha512-[A-Za-z0-9+/]+={0,2}$/;
-const ALLOWED_TARBALL_HOSTS = new Set([
-  "registry.npmjs.org",
-  "github.com",
-  "codeload.github.com",
-  "objects.githubusercontent.com",
-]);
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const CHROME_FOR_TESTING_VERSION_RE = /^(\d+)\.\d+\.\d+\.\d+$/;
+const SIMPLE_NODE_FLOOR_RE = /^>=\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?$/;
+const ALLOWED_TARBALL_HOSTS = new Set(["registry.npmjs.org"]);
 const LIFECYCLE_SCRIPT_KEYS = new Set([
   "preinstall",
   "install",
@@ -120,15 +120,43 @@ function compareSemver(a, b) {
 }
 
 /**
- * Determine whether an axe-core version requires explicit opt-in for SC 2.5.3
- * `label-content-name-mismatch` (experimental below 4.14.0, native >= 4.14.0).
- * @param {string} axeCoreVersion
- * @returns {"native" | "explicit-enable-required"}
+ * Parse a single-clause `>=X[.Y[.Z]]` engines.node range into a full semver floor.
+ * Returns null for compound ranges (`||`, `^`, upper bounds), which are not floors.
+ * @param {unknown} range
+ * @returns {string | null}
  */
-function classifyLabelContentNameMismatch(axeCoreVersion) {
-  return compareSemver(axeCoreVersion, "4.14.0") >= 0
-    ? "native"
-    : "explicit-enable-required";
+function parseSimpleNodeFloor(range) {
+  if (typeof range !== "string") return null;
+  const match = SIMPLE_NODE_FLOOR_RE.exec(range.trim());
+  if (!match) return null;
+  return `${Number(match[1])}.${Number(match[2] ?? 0)}.${Number(match[3] ?? 0)}`;
+}
+
+/**
+ * Run `npm config get <key>` with an isolated HOME so only project config applies.
+ * @param {string} key
+ * @param {string[]} extraArgs
+ * @param {string} cwd
+ * @returns {string}
+ */
+function npmConfigGet(key, extraArgs, cwd) {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "a11y-npmrc-verify-"));
+  try {
+    return execFileSync("npm", ["config", "get", key, ...extraArgs], {
+      cwd,
+      env: {
+        ...process.env,
+        HOME: tempDir,
+        npm_config_cache: path.join(tempDir, ".npm-cache"),
+        npm_config_userconfig: path.join(tempDir, ".npmrc"),
+        npm_config_ignore_scripts: undefined,
+        NPM_CONFIG_IGNORE_SCRIPTS: undefined,
+      },
+      encoding: "utf8",
+    }).trim();
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -350,10 +378,9 @@ describe("A11Y-1.7: accessibility dependency manifest and frozen lockfile (OD-1)
       typeof pkg.version === "string" && isExactPinnedSemver(pkg.version),
       "manifest version must be exact semver"
     );
-    assert.ok(
-      pkg.engines && typeof pkg.engines.node === "string" && pkg.engines.node.includes("22"),
-      "manifest engines.node must target Node 22+"
-    );
+    const manifestFloor = parseSimpleNodeFloor(pkg.engines && pkg.engines.node);
+    assert.ok(manifestFloor, "manifest engines.node must be a single >= floor");
+    assert.ok(compareSemver(manifestFloor, "22.0.0") >= 0, "manifest engines.node must target Node 22+");
 
     if (Object.hasOwn(pkg, "scripts") && pkg.scripts && typeof pkg.scripts === "object") {
       for (const scriptName of Object.keys(pkg.scripts)) {
@@ -476,36 +503,139 @@ describe("A11Y-1.7: accessibility dependency manifest and frozen lockfile (OD-1)
     }
   });
 
-  it("A11Y-1.7: enforces SC 2.5.3 label-content-name-mismatch semver threshold (< 4.14.0 vs >= 4.14.0) on resolved axe-core", () => {
-    // Boundary checks catch lexicographic traps ("4.9.0" > "4.14.0") and prereleases.
-    for (const legacyVersion of ["3.5.5", "4.9.0", "4.10.2", "4.13.9", "4.14.0-rc.1"]) {
-      assert.equal(
-        classifyLabelContentNameMismatch(legacyVersion),
-        "explicit-enable-required",
-        `axe-core ${legacyVersion} must require explicit label-content-name-mismatch enablement`
+  it("A11Y-1.7: sets engines.node to at least the highest Node floor required by any locked package", () => {
+    const pkg = readJson(PKG_PATH);
+    const lock = readJson(LOCK_PATH);
+    const manifestFloor = parseSimpleNodeFloor(pkg.engines.node);
+    assert.ok(manifestFloor, "manifest engines.node must be a single >= floor");
+    assert.equal(
+      lock.packages[""].engines && lock.packages[""].engines.node,
+      pkg.engines.node,
+      "root lockfile engines.node must match package.json"
+    );
+
+    let checked = 0;
+    for (const [key, entry] of Object.entries(lock.packages)) {
+      if (key === "") continue;
+      const floor = parseSimpleNodeFloor(entry.engines && entry.engines.node);
+      if (!floor) continue;
+      checked += 1;
+      assert.ok(
+        compareSemver(manifestFloor, floor) >= 0,
+        `engines.node ${pkg.engines.node} is below ${key}@${entry.version} requirement ${entry.engines.node}`
       );
     }
-    for (const nativeVersion of ["4.14.0", "4.14.1", "4.15.0", "5.0.0"]) {
-      assert.equal(
-        classifyLabelContentNameMismatch(nativeVersion),
-        "native",
-        `axe-core ${nativeVersion} includes SC 2.5.3 label-content-name-mismatch natively`
-      );
-    }
+    assert.ok(checked > 0, "expected locked packages declaring engines.node floors");
+  });
+
+  it("A11Y-1.7: resolves @axe-core/cli to a locked axe-core >= 4.14.0 so SC 2.5.3 label-content-name-mismatch is native", () => {
+    // Guard the comparator against lexicographic traps ("4.9.0" > "4.14.0") and prereleases.
+    assert.equal(compareSemver("4.9.0", "4.14.0"), -1);
+    assert.equal(compareSemver("4.14.0-rc.1", "4.14.0"), -1);
+    assert.equal(compareSemver("4.14.0", "4.14.0"), 0);
 
     const lock = readJson(LOCK_PATH);
-    const axeCoreEntries = Object.entries(lock.packages).filter(
-      ([key]) => key === "node_modules/axe-core" || key.endsWith("/node_modules/axe-core")
+    const cliEntry = lock.packages["node_modules/@axe-core/cli"];
+    assert.ok(cliEntry, "lockfile must contain @axe-core/cli");
+    assert.ok(
+      cliEntry.dependencies && Object.hasOwn(cliEntry.dependencies, "axe-core"),
+      "@axe-core/cli must depend on axe-core"
     );
-    assert.ok(axeCoreEntries.length >= 1, "lockfile must resolve at least one axe-core package");
 
-    for (const [key, entry] of axeCoreEntries) {
-      const status = classifyLabelContentNameMismatch(entry.version);
+    // Node resolution: a nested copy under the CLI wins over the hoisted copy.
+    const resolvedKey = [
+      "node_modules/@axe-core/cli/node_modules/axe-core",
+      "node_modules/axe-core",
+    ].find((key) => Object.hasOwn(lock.packages, key));
+    assert.ok(resolvedKey, "lockfile must resolve axe-core for @axe-core/cli");
+    const lockedAxeCore = lock.packages[resolvedKey].version;
+    assert.ok(
+      compareSemver(lockedAxeCore, "4.14.0") >= 0,
+      `${resolvedKey}@${lockedAxeCore} must be >= 4.14.0, otherwise the scanner must explicitly enable label-content-name-mismatch`
+    );
+
+    for (const [key, entry] of Object.entries(lock.packages)) {
+      if (key === "node_modules/axe-core" || key.endsWith("/node_modules/axe-core")) {
+        assert.ok(
+          compareSemver(entry.version, "4.14.0") >= 0,
+          `${key}@${entry.version} must be >= 4.14.0`
+        );
+      }
+    }
+  });
+
+  it("A11Y-1.7: neutralizes every locked package install script via scripts/accessibility/.npmrc ignore-scripts=true", () => {
+    const lock = readJson(LOCK_PATH);
+    const withInstallScripts = Object.entries(lock.packages)
+      .filter(([, entry]) => entry && entry.hasInstallScript === true)
+      .map(([key]) => key);
+    assert.ok(
+      withInstallScripts.includes("node_modules/chromedriver"),
+      "expected chromedriver's binary-download install script to be recorded in the lockfile"
+    );
+
+    assert.equal(fs.statSync(NPMRC_PATH).isFile(), true, "scripts/accessibility/.npmrc must exist");
+    const npmrcSettings = new Map(
+      fs
+        .readFileSync(NPMRC_PATH, "utf8")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith("#") && !line.startsWith(";"))
+        .map((line) => {
+          const eq = line.indexOf("=");
+          return [line.slice(0, eq).trim(), line.slice(eq + 1).trim()];
+        })
+    );
+    assert.equal(npmrcSettings.get("ignore-scripts"), "true", ".npmrc must set ignore-scripts=true");
+
+    // Effective config, both from the directory itself and via --prefix from elsewhere.
+    assert.equal(npmConfigGet("ignore-scripts", [], A11Y_DIR), "true");
+    assert.equal(npmConfigGet("ignore-scripts", ["--prefix", A11Y_DIR], os.tmpdir()), "true");
+
+    for (const key of withInstallScripts) {
       assert.equal(
-        status,
-        "native",
-        `${key}@${entry.version} must be >= 4.14.0 so SC 2.5.3 label-content-name-mismatch is native`
+        npmrcSettings.get("ignore-scripts"),
+        "true",
+        `${key} declares an install script that must not run during npm ci`
       );
+    }
+  });
+
+  it("A11Y-1.7: pins Chrome for Testing browser and driver binaries with SHA-256 digests matching the locked chromedriver major", () => {
+    const pins = readJson(BROWSER_PINS_PATH);
+    const lock = readJson(LOCK_PATH);
+
+    assert.equal(typeof pins.version, "string", "browser-pins.json must declare version");
+    const versionMatch = CHROME_FOR_TESTING_VERSION_RE.exec(pins.version);
+    assert.ok(versionMatch, `browser-pins.json version must be a 4-part Chrome version, got ${pins.version}`);
+
+    const chromedriverEntry = lock.packages["node_modules/chromedriver"];
+    assert.ok(chromedriverEntry, "lockfile must contain chromedriver");
+    assert.equal(
+      Number(versionMatch[1]),
+      parseSemver(chromedriverEntry.version).major,
+      "pinned Chrome major must equal the locked chromedriver npm package major"
+    );
+
+    for (const [component, archive, binary] of [
+      ["chrome", "chrome-linux64.zip", "chrome-linux64/chrome"],
+      ["chromedriver", "chromedriver-linux64.zip", "chromedriver-linux64/chromedriver"],
+    ]) {
+      const pin = pins[component];
+      assert.ok(pin && typeof pin === "object", `browser-pins.json must declare ${component}`);
+
+      const url = new URL(pin.url);
+      assert.equal(url.protocol, "https:", `${component} url must use HTTPS`);
+      assert.equal(url.hostname, "storage.googleapis.com", `${component} url must be on storage.googleapis.com`);
+      assert.ok(
+        url.pathname.endsWith(`/${pins.version}/linux64/${archive}`),
+        `${component} url must reference ${pins.version}/linux64/${archive}`
+      );
+
+      assert.match(pin.zip_sha256, SHA256_HEX_RE, `${component} zip_sha256 must be 64 lowercase hex`);
+      assert.match(pin.binary_sha256, SHA256_HEX_RE, `${component} binary_sha256 must be 64 lowercase hex`);
+      assert.notEqual(pin.zip_sha256, pin.binary_sha256, `${component} zip and binary digests must differ`);
+      assert.equal(pin.binary_path, binary, `${component} binary_path must be ${binary}`);
     }
   });
 
