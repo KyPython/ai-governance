@@ -47,6 +47,10 @@ def _urlopen(req, *a, **k):
             {"path": path, "body": json.loads(req.data)}))
         return _Resp(200, b"{}")
     code, body = _state.get(path.split("?")[0], (404, {"message": "Not Found"}))
+    if code == "URLError":
+        raise urllib.error.URLError(body)
+    if code == "TimeoutError":
+        raise TimeoutError(body)
     data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
     if code >= 400:
         raise urllib.error.HTTPError(req.full_url, code, "err", {}, io.BytesIO(data))
@@ -157,6 +161,25 @@ class OptinProtect(unittest.TestCase):
                 self.assertIn(f"HTTP {status}", res.stderr)
                 expected_msg = body["message"] if isinstance(body, dict) else body
                 self.assertIn(expected_msg, res.stderr)
+
+    def test_A11Y_3_1_protection_read_malformed_or_transport_error_exits_4(self):
+        cases = {
+            "HTTP 200 invalid JSON": (200, "{invalid json", False, None),
+            "URLError connection failure": ("URLError", "connection refused", False, "connection refused"),
+            "TimeoutError socket timeout": ("TimeoutError", "timed out", False, "timed out"),
+            "HTTP 200 invalid JSON in dry run": (200, "{invalid json", True, None),
+        }
+        for name, (status, body, dry_run, expected_detail) in cases.items():
+            with self.subTest(case=name):
+                state = fake_github([CHECK, "test", HUMAN])
+                state[f"/repos/{REPO}/branches/main/protection"] = (status, body)
+                res, put = run_protect(state, dry_run=dry_run)
+                self.assertEqual(res.returncode, 4, f"stdout={res.stdout!r} stderr={res.stderr!r}")
+                self.assertIsNone(put, "must not PUT branch protection when reading protection fails")
+                self.assertIn("NOT PROTECTED: cannot read branch protection", res.stderr)
+                self.assertNotIn("Traceback", res.stderr)
+                if expected_detail:
+                    self.assertIn(expected_detail, res.stderr)
 
 
 if __name__ == "__main__":

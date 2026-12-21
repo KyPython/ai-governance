@@ -95,7 +95,10 @@ for c in runs:
         skipped.append(f"{c['name']} (does not run on pull_request)"); continue
     if c["conclusion"] not in ("success","skipped","neutral"): skipped.append(f"{c['name']} ({c['conclusion']} on PR - fix before requiring)"); continue
     req.add(c["name"])
-s,prot=api("GET",f"/repos/{R}/branches/{DB}/protection")
+try:
+    s,prot=api("GET",f"/repos/{R}/branches/{DB}/protection")
+except (ValueError, OSError) as e:
+    print(f"NOT PROTECTED: cannot read branch protection ({e})", file=sys.stderr); sys.exit(4)
 if s==200 and isinstance(prot,dict):
     for c in (prot.get("required_status_checks") or {}).get("checks",[]):
         if c["context"]==HUMAN:  # A11Y-3.1: keep the configured human-review Check Run even though it never runs on pull_request
