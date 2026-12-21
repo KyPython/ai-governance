@@ -356,8 +356,16 @@ class A11yConfigReview(Base):
             "ui: false\nrationale: 2026-12-20\n",
             "ui: false\nrationale: -0x10\n",
             "ui: false\nrationale: 1:30\n",
+            "ui: false\nrationale: 1:05._5\n",
+            "ui: false\nrationale: ._5\n",
             "ui: false\nrationale: =\n",
             "ui: false\nrationale: <<\n",
+            "ui: false\nrationale: CLI:\u00a0no web UI\n",
+            "ui: false\nrationale: \u00a0123\n",
+            "ui: false\nrationale: false\u00a0\n",
+            "ui: false\nrationale: \u00a0[broken\n",
+            "ui: false\nrationale: \u3000true\n",
+            "ui: false\nrationale: CLI\u00a0# comment\n",
         )
         for text in bad_cases:
             with self.subTest(text=text):

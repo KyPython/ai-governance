@@ -1025,11 +1025,11 @@ jobs:
                           doc[key] = ("str", q.group(1) if q.group(1) is not None else q.group(2))
                           continue
                       raw = re.sub(r" +#.*$", "", raw)
-                      if not raw or raw[0] in "-?:,[]{}#&*!|>'\"%@`" or ": " in raw or raw.endswith(":"):
+                      if not raw or raw[0] in "-?:,[]{}#&*!|>'\"%@`" or re.search(r"^\s|\s$|:\s|\s#", raw) or raw.endswith(":"):
                           return False
                       if raw == "false":
                           doc[key] = ("bool", False)
-                      elif re.fullmatch(r"(?i)null|~|true|false|yes|no|on|off|y|n|=|<<|[-+]?(\d[\d_]*(\.[\d_]*)?|\.\d[\d_]*)([eE][-+]?\d[\d_]*)?|[-+]?\.(inf|nan)|[-+]?0x[0-9a-f_]+|[-+]?0o[0-7_]+|[-+]?0b[01_]+|[-+]?\d[\d_]*(:[0-5]?\d)+(\.\d*)?|\d{4}-\d{1,2}-\d{1,2}([Tt ]+\d{1,2}:\d{2}:\d{2}(\.\d*)?( *(Z|[-+]\d{1,2}(:\d{2})?))?)?", raw):
+                      elif re.fullmatch(r"(?i)null|~|true|false|yes|no|on|off|y|n|=|<<|[-+]?(\d[\d_]*(\.[\d_]*)?|\._*\d[\d_]*)([eE][-+]?\d[\d_]*)?|[-+]?\.(inf|nan)|[-+]?0x[0-9a-f_]+|[-+]?0o[0-7_]+|[-+]?0b[01_]+|[-+]?\d[\d_]*(:[0-5]?\d)+(\.[\d_]*)?|\d{4}-\d{1,2}-\d{1,2}([Tt ]+\d{1,2}:\d{2}:\d{2}(\.\d*)?( *(Z|[-+]\d{1,2}(:\d{2})?))?)?", raw):
                           return False
                       else:
                           doc[key] = ("str", raw)
