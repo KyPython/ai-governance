@@ -96,13 +96,14 @@ for c in runs:
     if c["conclusion"] not in ("success","skipped","neutral"): skipped.append(f"{c['name']} ({c['conclusion']} on PR - fix before requiring)"); continue
     req.add(c["name"])
 s,prot=api("GET",f"/repos/{R}/branches/{DB}/protection")
-if s==200:
+if s==200 and isinstance(prot,dict):
     for c in (prot.get("required_status_checks") or {}).get("checks",[]):
         if c["context"]==HUMAN:  # A11Y-3.1: keep the configured human-review Check Run even though it never runs on pull_request
             req.add(HUMAN); kept.append(f"{HUMAN} (configured; reported via workflow_run / pull_request_review)")
         elif c["context"] not in req: skipped.append(f"{c['context']} (previously required, did not run on PR - dropped)")
-elif s==403:
-    print(f"NOT PROTECTED: HTTP 403 {prot.get('message') if isinstance(prot,dict) else prot}", file=sys.stderr); sys.exit(4)
+elif s!=404:  # Fail closed so read errors never overwrite protection without a11y-human-review
+    msg=prot.get("message") if isinstance(prot,dict) and prot.get("message") else prot
+    print(f"NOT PROTECTED: cannot read branch protection (HTTP {s}: {msg})", file=sys.stderr); sys.exit(4)
 _,repo=api("GET",f"/repos/{R}")
 linear = bool(repo.get("allow_squash_merge") or repo.get("allow_rebase_merge"))
 body={"required_status_checks":{"strict":True,"checks":[{"context":c,"app_id":APP} for c in sorted(req)]},

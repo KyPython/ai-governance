@@ -137,6 +137,27 @@ class OptinProtect(unittest.TestCase):
         self.assertIn(f"required checks = {sorted([CHECK, 'test', HUMAN])}", res.stdout)
         self.assertIn("DRY RUN - protection not changed", res.stdout)
 
+    def test_A11Y_3_1_protection_read_error_aborts_without_putting(self):
+        cases = {
+            "HTTP 401 unauthorized": (401, {"message": "Bad credentials"}, False),
+            "HTTP 403 forbidden": (403, {"message": "Forbidden"}, False),
+            "HTTP 429 rate limited": (429, {"message": "API rate limit exceeded"}, False),
+            "HTTP 500 server error": (500, {"message": "Internal Server Error"}, False),
+            "HTTP 502 plain text gateway error": (502, "Bad Gateway", False),
+            "HTTP 500 in dry run": (500, {"message": "Internal Server Error"}, True),
+        }
+        for name, (status, body, dry_run) in cases.items():
+            with self.subTest(case=name):
+                state = fake_github([CHECK, "test", HUMAN])
+                state[f"/repos/{REPO}/branches/main/protection"] = (status, body)
+                res, put = run_protect(state, dry_run=dry_run)
+                self.assertEqual(res.returncode, 4, f"stdout={res.stdout!r} stderr={res.stderr!r}")
+                self.assertIsNone(put, "must not PUT branch protection when existing protection could not be read")
+                self.assertIn("NOT PROTECTED", res.stderr)
+                self.assertIn(f"HTTP {status}", res.stderr)
+                expected_msg = body["message"] if isinstance(body, dict) else body
+                self.assertIn(expected_msg, res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
