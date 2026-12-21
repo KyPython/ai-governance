@@ -6,3 +6,6 @@ updates:
   - package-ecosystem: "pip"
     directory: "/"
     schedule: {interval: "weekly"}
+  - package-ecosystem: "npm"
+    directory: "/scripts/accessibility"
+    schedule: {interval: "weekly"}
