@@ -62,6 +62,93 @@ rationale: "CLI tool (#344); handles \\"quotes\\" and 'apostrophes' # keep" # st
   });
 });
 
+test("A11Y-1.3 / A11Y-1.4: parseYaml preserves apostrophes inside plain scalars while stripping trailing comments and keeping # in quotes", () => {
+  const plainApostrophe = `
+ui: false
+rationale: It's a CLI tool # trailing comment
+`;
+  assert.deepEqual(parseYaml(plainApostrophe), {
+    ui: false,
+    rationale: "It's a CLI tool",
+  });
+  const validated = validateA11yConfig("ui: false\nrationale: It's a CLI tool\n");
+  assert.equal(validated.mode, "ui:false");
+  assert.equal(validated.valid, true);
+  assert.equal(validated.rationale, "It's a CLI tool");
+
+  // Apostrophe after interior space, double quotes mid-plain-scalar, sequence plain item, flow array item
+  const edgeCases = `
+rationale: go 'round and say "hi" in users' CLI # strip this
+items:
+  - It's a plain sequence item # strip this too
+  - 'quoted # kept' # strip comment after single-quoted value
+  - "double # kept" # strip comment after double-quoted value
+flow: [It's ok, 'single # kept', "double # kept"] # strip flow comment
+`;
+  assert.deepEqual(parseYaml(edgeCases), {
+    rationale: `go 'round and say "hi" in users' CLI`,
+    items: [
+      "It's a plain sequence item",
+      "quoted # kept",
+      "double # kept",
+    ],
+    flow: ["It's ok", "single # kept", "double # kept"],
+  });
+
+  // Unterminated quotes at token-start positions and unescaped quotes inside single-quoted scalars still fail closed
+  assert.throws(() => parseYaml("rationale: 'It's broken'\n"), SyntaxError);
+  assert.throws(() => parseYaml("rationale: 'unterminated\n"), SyntaxError);
+  assert.throws(() => parseYaml('rationale: "unterminated\n'), SyntaxError);
+});
+
+test("A11Y-1.4: parseYaml trims trailing whitespace in linear time on long interior space runs", () => {
+  const longSpaces = " ".repeat(80000);
+  const input = `ui: false\nrationale: a${longSpaces}b   \n`;
+  const start = performance.now();
+  const parsed = parseYaml(input);
+  const elapsedMs = performance.now() - start;
+  assert.equal(parsed.ui, false);
+  assert.equal(parsed.rationale, `a${longSpaces}b`);
+  assert.ok(
+    elapsedMs < 200,
+    `Expected linear-time trailing-whitespace trim (<200ms), took ${elapsedMs.toFixed(1)}ms`,
+  );
+});
+
+test("A11Y-1.4: parseYaml and validateA11yConfig reject second mapping separator in plain scalars while keeping quoted values valid", () => {
+  for (const invalidSample of [
+    "ui: false\nrationale: Scope: CLI only\n",
+    "ui: false\nrationale: Scope:\n",
+    "ui: false\nrationale: Scope: # comment\n",
+    "items:\n  - a: b: c\n",
+    "urls: [Scope:]\n",
+  ]) {
+    assert.throws(
+      () => parseYaml(invalidSample),
+      SyntaxError,
+      `Expected parseYaml to reject unquoted mapping separator in ${JSON.stringify(invalidSample)}`,
+    );
+  }
+
+  const invalidRes = validateA11yConfig("ui: false\nrationale: Scope: CLI only\n");
+  assert.equal(invalidRes.mode, "undeclared");
+  assert.equal(invalidRes.valid, false);
+
+  const quotedDouble = validateA11yConfig('ui: false\nrationale: "Scope: CLI only"\n');
+  assert.equal(quotedDouble.mode, "ui:false");
+  assert.equal(quotedDouble.valid, true);
+  assert.equal(quotedDouble.rationale, "Scope: CLI only");
+
+  const quotedSingle = validateA11yConfig("ui: false\nrationale: 'Scope: CLI only'\n");
+  assert.equal(quotedSingle.mode, "ui:false");
+  assert.equal(quotedSingle.valid, true);
+  assert.equal(quotedSingle.rationale, "Scope: CLI only");
+
+  // Colons not followed by whitespace/EOL (e.g. URLs, host:port) remain valid in plain scalars
+  const unquotedUrl = parseYaml("wait_on: http://localhost:4321/health\n");
+  assert.equal(unquotedUrl.wait_on, "http://localhost:4321/health");
+});
+
 test("A11Y-1.2: parseYaml parses sequences of maps and zero-indent sequences for waiver reuse", () => {
   const raw = `
 exemptions:
@@ -290,6 +377,40 @@ test("A11Y-1.3: ui:false emits non-blocking driftWarning when web-serving files 
   assert.deepEqual(driftRes.driftFiles, ["public/index.html", "src/components/App.tsx"]);
   assert.match(driftRes.driftWarning, /public\/index\.html/);
   assert.match(driftRes.driftWarning, /src\/components\/App\.tsx/);
+});
+
+test("A11Y-1.3: detectWebServingDrift flags nested docs routes under serving roots while excluding repository docs", () => {
+  const detected = detectWebServingDrift([
+    "public/docs/index.html",
+    "public/doc/guide.html",
+    "src/pages/docs/overview.tsx",
+    "app/docs/page.tsx",
+    "static/docs/app.js",
+    "docs/index.html",
+    "docs/public/index.html",
+    "doc/index.html",
+    "packages/cli/docs/index.html",
+    "public/docs/README.md",
+    "src/components/__tests__/App.tsx",
+  ]);
+  assert.deepEqual(detected, [
+    "public/docs/index.html",
+    "public/doc/guide.html",
+    "src/pages/docs/overview.tsx",
+    "app/docs/page.tsx",
+    "static/docs/app.js",
+  ]);
+
+  const res = classifyConfigChange({
+    baseConfigRaw: BASE_UI_FALSE,
+    headConfigRaw: BASE_UI_FALSE,
+    changedFiles: ["public/docs/index.html", "docs/index.html"],
+    addedFiles: ["public/docs/index.html", "docs/index.html"],
+  });
+  assert.equal(res.mode, "ui:false");
+  assert.equal(res.valid, true);
+  assert.deepEqual(res.driftFiles, ["public/docs/index.html"]);
+  assert.match(res.driftWarning, /public\/docs\/index\.html/);
 });
 
 test("A11Y-1.3: first schema-valid command-free ui:false declaration routes to lighter-od3 with ownerNoticeRequired", () => {
@@ -740,4 +861,269 @@ urls:
     ]),
     [],
   );
+});
+
+test("A11Y-4.2 / A11Y-1.4: trusted base lookup requires exact refs/remotes/origin/<branch> commit and rejects fallback ref namespaces", (t) => {
+  const { cloneDir } = createTempRepoWithOrigin(t, {
+    ".a11y.yml": BASE_UI_FALSE,
+    ".a11y-exempt.yml": "exemptions: []\n",
+  });
+  const headSha = gitRun(cloneDir, ["rev-parse", "HEAD"]);
+
+  // Supported headRef forms continue to work against the real origin/main commit
+  for (const headForm of ["HEAD", headSha.slice(0, 7), headSha, "feat/pr-change", "refs/heads/feat/pr-change"]) {
+    const ok = classifyRepository({ repoDir: cloneDir, baseRef: "main", headRef: headForm });
+    assert.equal(ok.mode, "ui:false");
+    assert.equal(ok.headCommit, headSha);
+  }
+
+  // Delete real origin/main and plant fallback-namespace refs that rev-parse would resolve
+  gitRun(cloneDir, ["update-ref", "-d", "refs/remotes/origin/main"]);
+  gitRun(cloneDir, ["update-ref", "refs/heads/refs/remotes/origin/main", headSha]);
+
+  assert.throws(
+    () => readBaseExemptions({ repoDir: cloneDir, baseRef: "main" }),
+    (err) => err instanceof Error,
+    "readBaseExemptions must not resolve refs/heads/refs/remotes/origin/main",
+  );
+  assert.throws(
+    () => classifyRepository({ repoDir: cloneDir, baseRef: "main", headRef: "HEAD" }),
+    (err) => err instanceof Error,
+    "classifyRepository must not resolve refs/heads/refs/remotes/origin/main",
+  );
+
+  gitRun(cloneDir, ["update-ref", "-d", "refs/heads/refs/remotes/origin/main"]);
+  gitRun(cloneDir, ["update-ref", "refs/tags/refs/remotes/origin/main", headSha]);
+
+  assert.throws(
+    () => readBaseExemptions({ repoDir: cloneDir, baseRef: "main" }),
+    (err) => err instanceof Error,
+    "readBaseExemptions must not resolve refs/tags/refs/remotes/origin/main",
+  );
+  assert.throws(
+    () => classifyRepository({ repoDir: cloneDir, baseRef: "main", headRef: "HEAD" }),
+    (err) => err instanceof Error,
+    "classifyRepository must not resolve refs/tags/refs/remotes/origin/main",
+  );
+
+  // Exact ref pointing to a non-commit object (blob) must fail closed
+  const blobSha = gitRun(cloneDir, ["rev-parse", "HEAD:.a11y.yml"]);
+  gitRun(cloneDir, ["update-ref", "refs/remotes/origin/non-commit", blobSha]);
+  assert.throws(
+    () => readBaseExemptions({ repoDir: cloneDir, baseRef: "non-commit" }),
+    /commit/i,
+  );
+  assert.throws(
+    () => classifyRepository({ repoDir: cloneDir, baseRef: "non-commit", headRef: "HEAD" }),
+    /commit/i,
+  );
+});
+
+test("A11Y-1.2 / A11Y-4.2: readBaseExemptions, classifyRepository, and CLI read root config/waivers when invoked from a subdirectory", (t) => {
+  const baseExempt = "exemptions: []\n";
+  const { cloneDir } = createTempRepoWithOrigin(t, {
+    ".a11y.yml": BASE_UI_TRUE,
+    ".a11y-exempt.yml": baseExempt,
+    "packages/sub/dir/README.md": "# nested\n",
+  });
+
+  // Also ensure diff.relative=true does not truncate changedFiles when invoked from a subdir
+  gitRun(cloneDir, ["config", "diff.relative", "true"]);
+
+  fs.writeFileSync(path.join(cloneDir, ".a11y.yml"), BASE_UI_FALSE, "utf8");
+  fs.writeFileSync(path.join(cloneDir, "packages/sub/dir/notes.txt"), "hi\n", "utf8");
+  gitRun(cloneDir, ["add", "."]);
+  gitRun(cloneDir, ["commit", "-m", "chore: downgrade config from root"]);
+
+  const subDir = path.join(cloneDir, "packages/sub/dir");
+
+  const exemptions = readBaseExemptions({ repoDir: subDir, baseRef: "main" });
+  assert.equal(exemptions.exists, true);
+  assert.equal(exemptions.content, baseExempt);
+
+  const res = classifyRepository({ repoDir: subDir, baseRef: "main", headRef: "HEAD" });
+  assert.equal(res.mode, "ui:false");
+  assert.equal(res.valid, true);
+  assert.equal(res.baseMode, "ui:true");
+  assert.equal(res.requiresOwnerProof, true);
+  assert.equal(res.baseExemptions.exists, true);
+  assert.equal(res.baseExemptions.content, baseExempt);
+  assert.deepEqual([...res.changedFiles].sort(), [".a11y.yml", "packages/sub/dir/notes.txt"]);
+
+  const cliRun = spawnSync(
+    process.execPath,
+    [CLASSIFY_SCRIPT, "--base-ref", "main"],
+    { cwd: subDir, encoding: "utf8" },
+  );
+  assert.equal(cliRun.status, 0, `Expected CLI exit 0 from subdir, stderr=${cliRun.stderr}`);
+  const parsed = JSON.parse(cliRun.stdout);
+  assert.equal(parsed.mode, "ui:false");
+  assert.equal(parsed.baseMode, "ui:true");
+  assert.equal(parsed.baseExemptions.exists, true);
+});
+
+test("A11Y-1.3 / A11Y-1.4: classifyRepository handles >1 MiB git diff output without ENOBUFS and fails closed with clear diagnostic if diff limit is exceeded", (t) => {
+  const { cloneDir } = createTempRepoWithOrigin(t, {
+    "README.md": "# demo\n",
+  });
+
+  const emptyBlobSha = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+    cwd: cloneDir,
+    input: "",
+    encoding: "utf8",
+  }).trim();
+  const a11yBlobSha = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+    cwd: cloneDir,
+    input: BASE_UI_FALSE,
+    encoding: "utf8",
+  }).trim();
+
+  // Construct >1.2 MiB of NUL-delimited diff output via git plumbing (fast, no working-tree bloat)
+  const fileCount = 6000;
+  const pathPad = "segment-".repeat(24);
+  const indexLines = [`100644 blob ${a11yBlobSha}\t.a11y.yml`];
+  for (let i = 0; i < fileCount; i += 1) {
+    indexLines.push(`100644 blob ${emptyBlobSha}\tbulk/${pathPad}${String(i).padStart(5, "0")}.txt`);
+  }
+  execFileSync("git", ["update-index", "--index-info"], {
+    cwd: cloneDir,
+    input: `${indexLines.join("\n")}\n`,
+    encoding: "utf8",
+  });
+  const treeSha = gitRun(cloneDir, ["write-tree"]);
+  const parentSha = gitRun(cloneDir, ["rev-parse", "HEAD"]);
+  const bulkCommit = gitRun(cloneDir, ["commit-tree", treeSha, "-p", parentSha, "-m", "feat: bulk diff"]);
+  gitRun(cloneDir, ["update-ref", "HEAD", bulkCommit]);
+
+  const res = classifyRepository({ repoDir: cloneDir, baseRef: "main", headRef: "HEAD" });
+  assert.equal(res.mode, "ui:false");
+  assert.equal(res.valid, true);
+  assert.equal(res.reviewPath, "ordinary");
+  assert.equal(res.changedFiles.length, fileCount + 1);
+  assert.equal(res.addedFiles.length, fileCount + 1);
+
+  assert.throws(
+    () =>
+      classifyRepository({
+        repoDir: cloneDir,
+        baseRef: "main",
+        headRef: "HEAD",
+        maxDiffBufferBytes: 1024,
+      }),
+    /exceeded 1024 bytes.*partial/i,
+  );
+});
+
+test("A11Y-1.3: classifyRepository includes changed submodule pointers even when diff.ignoreSubmodules=all is configured", (t) => {
+  const { seedDir, cloneDir } = createTempRepoWithOrigin(t, {
+    "README.md": "# demo\n",
+  });
+
+  // Add a submodule gitlink (mode 160000) on origin/main
+  const baseSubSha = gitRun(seedDir, ["rev-parse", "HEAD"]);
+  gitRun(seedDir, ["update-index", "--add", "--cacheinfo", `160000,${baseSubSha},vendor/frontend`]);
+  gitRun(seedDir, ["commit", "-m", "chore: add submodule pointer"]);
+  gitRun(seedDir, ["push", "origin", "main"]);
+
+  // Sync clone to updated main and enable diff.ignoreSubmodules=all
+  gitRun(cloneDir, ["fetch", "origin", "main"]);
+  gitRun(cloneDir, ["checkout", "-B", "feat/pr-change", "origin/main"]);
+  gitRun(cloneDir, ["config", "diff.ignoreSubmodules", "all"]);
+
+  // PR adds first ui:false .a11y.yml AND updates the submodule pointer -> must route to ordinary, not lighter-od3
+  const nextSubSha = gitRun(cloneDir, ["rev-parse", "HEAD"]);
+  assert.notEqual(nextSubSha, baseSubSha);
+  fs.writeFileSync(path.join(cloneDir, ".a11y.yml"), BASE_UI_FALSE, "utf8");
+  gitRun(cloneDir, ["add", ".a11y.yml"]);
+  gitRun(cloneDir, ["update-index", "--cacheinfo", `160000,${nextSubSha},vendor/frontend`]);
+  gitRun(cloneDir, ["commit", "-m", "chore: add config and bump submodule"]);
+
+  const res = classifyRepository({ repoDir: cloneDir, baseRef: "main", headRef: "HEAD" });
+  assert.equal(res.mode, "ui:false");
+  assert.equal(res.valid, true);
+  assert.deepEqual([...res.changedFiles].sort(), [".a11y.yml", "vendor/frontend"]);
+  assert.equal(res.reviewPath, "ordinary");
+  assert.ok(res.reasons.includes("mixed-pr"));
+});
+
+test("A11Y-4.2 / A11Y-3.3: classifyRepository reads base config and waivers from one baseCommit snapshot while standalone readBaseExemptions resolves current tip", (t) => {
+  const exemptA = "# snapshot A\nexemptions: []\n";
+  const exemptB = "# snapshot B\nexemptions: []\n";
+  const { tmpRoot, seedDir, cloneDir } = createTempRepoWithOrigin(t, {
+    ".a11y.yml": BASE_UI_TRUE,
+    ".a11y-exempt.yml": exemptA,
+  });
+
+  const commitA = gitRun(cloneDir, ["rev-parse", "refs/remotes/origin/main"]);
+
+  // Prepare a newer base commit B without advancing cloneDir's refs/remotes/origin/main yet
+  fs.writeFileSync(path.join(seedDir, ".a11y.yml"), BASE_UI_FALSE, "utf8");
+  fs.writeFileSync(path.join(seedDir, ".a11y-exempt.yml"), exemptB, "utf8");
+  gitRun(seedDir, ["add", "."]);
+  gitRun(seedDir, ["commit", "-m", "chore: advance base to B"]);
+  gitRun(seedDir, ["push", "origin", "main"]);
+  gitRun(cloneDir, ["fetch", "origin", "refs/heads/main:refs/heads/next-base"]);
+  const commitB = gitRun(cloneDir, ["rev-parse", "refs/heads/next-base"]);
+  gitRun(cloneDir, ["update-ref", "refs/remotes/origin/main", commitA]);
+  assert.notEqual(commitB, commitA);
+  assert.equal(gitRun(cloneDir, ["rev-parse", "refs/remotes/origin/main"]), commitA);
+
+  // Locate real git binary on PATH and install a shim that simulates a concurrent fetch
+  // advancing refs/remotes/origin/main from commitA -> commitB right after the first show-ref lookup.
+  const realGit = (process.env.PATH || "")
+    .split(path.delimiter)
+    .map((dir) => path.join(dir, "git"))
+    .find((candidate) => {
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  assert.ok(realGit, "Expected git executable on PATH");
+
+  const shimDir = path.join(tmpRoot, "git-shim");
+  const markerFile = path.join(tmpRoot, "advanced.marker");
+  fs.mkdirSync(shimDir, { recursive: true });
+  const shimPath = path.join(shimDir, "git");
+  fs.writeFileSync(
+    shimPath,
+    `#!/bin/sh
+if [ "$1" = "show-ref" ] && [ ! -f "${markerFile}" ]; then
+  "${realGit}" "$@"
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    : > "${markerFile}"
+    "${realGit}" update-ref refs/remotes/origin/main "${commitB}" >/dev/null 2>&1
+  fi
+  exit "$rc"
+fi
+exec "${realGit}" "$@"
+`,
+    "utf8",
+  );
+  fs.chmodSync(shimPath, 0o755);
+
+  const run = spawnSync(
+    process.execPath,
+    [CLASSIFY_SCRIPT, "--repo", cloneDir, "--base-ref", "main", "--head-ref", "HEAD"],
+    {
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${shimDir}${path.delimiter}${process.env.PATH || ""}` },
+    },
+  );
+  assert.equal(run.status, 0, `Expected CLI exit 0, stderr=${run.stderr}`);
+  const parsed = JSON.parse(run.stdout);
+
+  // Both base config and base exemptions must come from commitA (same snapshot)
+  assert.equal(parsed.baseCommit, commitA);
+  assert.equal(parsed.baseMode, "ui:true");
+  assert.equal(parsed.baseExemptions.commitSha, commitA);
+  assert.equal(parsed.baseExemptions.content, exemptA);
+
+  // Standalone readBaseExemptions still resolves the updated current tip (commitB)
+  const latest = readBaseExemptions({ repoDir: cloneDir, baseRef: "main" });
+  assert.equal(latest.commitSha, commitB);
+  assert.equal(latest.content, exemptB);
 });

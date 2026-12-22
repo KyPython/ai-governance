@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "source": "https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json",
+  "platform": "linux64",
+  "version": "154.0.8037.92",
+  "chrome": {
+    "url": "https://storage.googleapis.com/chrome-for-testing-public/154.0.8037.92/linux64/chrome-linux64.zip",
+    "zip_sha256": "ff43322f335e436b2f4dcdfeeec5db032299e335a7e8c1c618b326e100ce8732",
+    "binary_path": "chrome-linux64/chrome",
+    "binary_sha256": "439f367a9a24dde467dca9c4e4c2feedd3266899c5a8e3eb17b68b05d4da9f5f"
+  },
+  "chromedriver": {
+    "url": "https://storage.googleapis.com/chrome-for-testing-public/154.0.8037.92/linux64/chromedriver-linux64.zip",
+    "zip_sha256": "cc99c87cfd10e1da1b7d42ea9800a211df279f5a47c19a55b02c927cb9f606c2",
+    "binary_path": "chromedriver-linux64/chromedriver",
+    "binary_sha256": "83dad64578afcd2036c3c31d02fd9e01efdd957ac45dd1de7c97b061ace9d6dc"
+  }
+}

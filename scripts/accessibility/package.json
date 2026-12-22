@@ -1,0 +1,14 @@
+{
+  "name": "ai-governance-accessibility-gate",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pinned WCAG 2.2 Level A / Lighthouse accessibility gate CLI dependencies for KyPython/ai-governance",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dependencies": {
+    "@axe-core/cli": "4.14.1",
+    "@lhci/cli": "0.17.0"
+  }
+}
