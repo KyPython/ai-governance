@@ -1,0 +1,288 @@
+# Reusable diff-hygiene gate (specs/accessibility-enforcement §9, A11Y-9.1 / A11Y-9.5).
+# Called as job `diff-hygiene`, so the required check context is `diff-hygiene / hygiene` (A11Y-3.1).
+# Gate scripts come only from job.workflow_repository at job.workflow_sha and are digest-verified
+# before any of them runs (A11Y-1.6). Read-only token throughout (A11Y-1.9). The step summary
+# follows the fixed A11Y-1.10 section order with inapplicable sections marked.
+name: diff-hygiene
+
+on:
+  workflow_call:
+    inputs:
+      governance-ref:
+        description: >-
+          Optional secondary pin. Leave empty: scripts always load from job.workflow_sha.
+          A non-empty value that differs from job.workflow_sha fails closed.
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      # SHA-256 of every gate script this job executes, in `sha256sum -c` format (A11Y-1.6).
+      # Update together with any change to these scripts.
+      GATE_SCRIPT_DIGESTS: |
+        87bcaf8cb200a93504bea850facf0a81e99b7bbe5f4498d6b2b6210577d28e50  scripts/accessibility/pin-integrity.js
+        24cc587a7526a4d09765f01eca9ada6168e702ae21126504987cc25dcccf0a9e  scripts/accessibility/run-diff-hygiene.js
+        f10b8ce66c3674f565020e59d8ce1e182b9728cef76106801421cfd931baa83a  scripts/accessibility/diff-hygiene.js
+        fdeb7e00dbbdb2f6fde53a68846ff12b8d894be9fa75290d9903b54daf3d4cc1  scripts/accessibility/summary.js
+    steps:
+      - name: Checkout gate scripts at job.workflow_sha
+        id: gate-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .a11y-gate-src
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            scripts/accessibility/pin-integrity.js
+            scripts/accessibility/run-diff-hygiene.js
+            scripts/accessibility/diff-hygiene.js
+            scripts/accessibility/summary.js
+
+      - name: Move gate scripts outside the workspace
+        id: gate-stage
+        run: |
+          set -euo pipefail
+          gate_dir="$RUNNER_TEMP/a11y-gate"
+          out_dir="$RUNNER_TEMP/diff-hygiene"
+          rm -rf "$gate_dir" "$out_dir"
+          mv "$GITHUB_WORKSPACE/.a11y-gate-src" "$gate_dir"
+          mkdir -p "$out_dir"
+          {
+            echo "GATE_DIR=$gate_dir"
+            echo "OUT_DIR=$out_dir"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.23.2"
+
+      - name: Verify workflow identity and gate script digests
+        id: bootstrap
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          GOVERNANCE_REF: ${{ inputs.governance-ref }}
+          CALLER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd "$GATE_DIR"
+          # Independent byte check before executing any gate script; scripts cannot verify themselves.
+          printf '%s' "$GATE_SCRIPT_DIGESTS" | sha256sum --strict --check -
+          manifest="$OUT_DIR/gate-manifest.json"
+          printf '%s' "$GATE_SCRIPT_DIGESTS" \
+            | jq -Rn '[inputs | select(length > 0) | capture("^(?<d>[0-9a-f]{64})  (?<p>[^ ]+)$") | {(.p): .d}] | add' \
+            > "$manifest"
+          node "$GATE_DIR/scripts/accessibility/pin-integrity.js" \
+            --workflow-repository "$WORKFLOW_REPOSITORY" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --caller-sha "$CALLER_SHA" \
+            --governance-ref "$GOVERNANCE_REF" \
+            --gate-dir "$GATE_DIR" \
+            --manifest-file "$manifest"
+
+      - name: Checkout caller repository at PR head
+        id: caller-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve merge base (fail closed)
+        id: refs
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BASE_REF" ] || [ -z "$HEAD_SHA" ]; then
+            echo "::error::diff-hygiene requires a pull_request event with base.ref and head.sha."
+            exit 1
+          fi
+          if ! git check-ref-format --branch "$BASE_REF" >/dev/null; then
+            echo "::error::Invalid pull request base ref."
+            exit 1
+          fi
+          if ! [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Pull request head SHA is not a full commit SHA."
+            exit 1
+          fi
+          base="refs/remotes/origin/$BASE_REF"
+          git rev-parse --verify --quiet --end-of-options "$base^{commit}" >/dev/null \
+            || { echo "::error::Fetched base origin/$BASE_REF not found."; exit 1; }
+          git cat-file -e "$HEAD_SHA^{commit}" \
+            || { echo "::error::PR head commit not present in checkout."; exit 1; }
+          merge_base="$(git merge-base "$base" "$HEAD_SHA")" \
+            || { echo "::error::git merge-base failed for origin/$BASE_REF and the PR head."; exit 1; }
+          echo "Merge base: $merge_base"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
+      - name: Synthesize Dependabot manifest file
+        id: dependabot
+        if: github.event.pull_request.user.login == 'dependabot[bot]'
+        env:
+          BASE: ${{ steps.refs.outputs.base }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          MANIFEST_OUT="$OUT_DIR/dependabot-manifest.txt" node --input-type=module <<'JS'
+          import fs from "node:fs";
+          import path from "node:path";
+          import { pathToFileURL } from "node:url";
+          const gate = (name) => pathToFileURL(path.join(process.env.GATE_DIR, "scripts/accessibility", name)).href;
+          const { gitMergeBase, changedFilesFromGit, synthesizeDependabotManifest } = await import(gate("run-diff-hygiene.js"));
+          const { areDependabotAllowedFiles, parseFilesTouchedSection } = await import(gate("diff-hygiene.js"));
+          if (parseFilesTouchedSection(process.env.PR_BODY) !== null) {
+            console.log("PR body declares ## Files touched; no manifest file needed.");
+            process.exit(0);
+          }
+          const mergeBase = gitMergeBase(process.env.BASE, process.env.HEAD_SHA);
+          const changedFiles = changedFilesFromGit(mergeBase, process.env.HEAD_SHA);
+          if (!areDependabotAllowedFiles(changedFiles)) {
+            console.log("Not a dependency/workflow-only change; no manifest file fallback.");
+            process.exit(0);
+          }
+          const entries = synthesizeDependabotManifest({ changedFiles, mergeBase });
+          fs.writeFileSync(process.env.MANIFEST_OUT, entries.join("\n") + "\n", "utf8");
+          console.log(`Synthesized ${entries.length} manifest entries.`);
+          JS
+          if [ -s "$OUT_DIR/dependabot-manifest.txt" ]; then
+            echo "manifest-file=$OUT_DIR/dependabot-manifest.txt" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run diff-hygiene gate
+        id: gate
+        env:
+          BASE: ${{ steps.refs.outputs.base }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MANIFEST_FILE: ${{ steps.dependabot.outputs.manifest-file }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+          args=(--base "$BASE" --head "$HEAD_SHA" --github-summary "$OUT_DIR/result.txt")
+          if [ -n "$MANIFEST_FILE" ]; then
+            args+=(--manifest-file "$MANIFEST_FILE")
+          fi
+          # Raw stdout stays out of the log; the summary step re-emits escaped annotations.
+          status=0
+          node "$GATE_DIR/scripts/accessibility/run-diff-hygiene.js" "${args[@]}" > "$OUT_DIR/stdout.txt" || status=$?
+          echo "exit-code=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Write step summary
+        if: always()
+        env:
+          BOOTSTRAP_OUTCOME: ${{ steps.bootstrap.outcome }}
+          CALLER_CHECKOUT_OUTCOME: ${{ steps.caller-checkout.outcome }}
+          REFS_OUTCOME: ${{ steps.refs.outcome }}
+          DEPENDABOT_OUTCOME: ${{ steps.dependabot.outcome }}
+          GATE_OUTCOME: ${{ steps.gate.outcome }}
+          GATE_EXIT_CODE: ${{ steps.gate.outputs.exit-code }}
+          PR_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ "$BOOTSTRAP_OUTCOME" != "success" ]; then
+            # Gate scripts are unverified, so none of them may run; emit the fixed order directly.
+            {
+              echo "## 1. Verdict and completeness"
+              echo ""
+              echo "- Verdict: **FAIL**"
+              echo "- Mode: \`diff-hygiene\`"
+              echo "- Automated checks complete: no"
+              echo ""
+              echo "## 2. Per-URL axe and Lighthouse results"
+              echo ""
+              echo "Not applicable (diff-hygiene: no URLs scanned)."
+              echo ""
+              echo "## 3. Stage errors"
+              echo ""
+              echo "- [bootstrap] gate checkout, workflow identity, or script digest verification did not succeed (outcome: ${BOOTSTRAP_OUTCOME:-unknown})"
+              echo ""
+              echo "## 4. Active exemptions"
+              echo ""
+              echo "Not applicable (diff-hygiene: exemptions do not apply)."
+              echo ""
+              echo "## 5. Artifact reference"
+              echo ""
+              echo "Not applicable (diff-hygiene: no scan artifact produced)."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::diff-hygiene bootstrap failed; see step summary."
+            exit 1
+          fi
+          node --input-type=module <<'JS'
+          import fs from "node:fs";
+          import path from "node:path";
+          import { pathToFileURL } from "node:url";
+          const env = process.env;
+          const gate = (name) => pathToFileURL(path.join(env.GATE_DIR, "scripts/accessibility", name)).href;
+          const { renderSummary, formatAnnotations } = await import(gate("summary.js"));
+
+          const stageErrors = [];
+          for (const [stage, outcome] of [
+            ["caller-checkout", env.CALLER_CHECKOUT_OUTCOME],
+            ["merge-base", env.REFS_OUTCOME],
+            ["dependabot-manifest", env.DEPENDABOT_OUTCOME],
+          ]) {
+            if (outcome && outcome !== "success" && outcome !== "skipped") {
+              stageErrors.push({ stage, message: `step outcome: ${outcome}` });
+            }
+          }
+
+          const resultPath = path.join(env.OUT_DIR, "result.txt");
+          const raw = fs.existsSync(resultPath) ? fs.readFileSync(resultPath, "utf8") : "";
+          const lists = { Blocking: [], Advisories: [], "Stage errors": [] };
+          let verdict = null;
+          let checksRun = "";
+          let current = null;
+          for (const line of raw.split(/\r?\n/)) {
+            const head = line.match(/^Diff-hygiene: (PASS|FAIL) /);
+            if (head && verdict === null) { verdict = head[1]; continue; }
+            const checks = line.match(/^  Checks run: (.*)$/);
+            if (checks) { checksRun = checks[1]; current = null; continue; }
+            const section = line.match(/^  (Blocking|Advisories|Stage errors):$/);
+            if (section) { current = section[1]; continue; }
+            const item = line.match(/^    - (.*)$/);
+            if (item && current) { lists[current].push(item[1]); continue; }
+            if (line.trim()) current = null;
+          }
+          if (verdict === null) {
+            stageErrors.push({
+              stage: "diff-hygiene",
+              message: `gate result unavailable (step outcome: ${env.GATE_OUTCOME || "unknown"})`,
+            });
+          }
+          const passed = verdict === "PASS" && env.GATE_EXIT_CODE === "0" && stageErrors.length === 0;
+          const prNumber = Number(env.PR_NUMBER);
+          const input = {
+            mode: "diff-hygiene",
+            passed,
+            pr: { repository: env.PR_REPOSITORY, number: Number.isFinite(prNumber) ? prNumber : undefined },
+            completeness: { automatedComplete: verdict !== null && checksRun !== "" && !checksRun.startsWith("none") },
+            stageErrors,
+            diffHygiene: {
+              blocking: lists.Blocking,
+              advisories: lists.Advisories,
+              stageErrors: lists["Stage errors"],
+            },
+          };
+          const summary = renderSummary(input);
+          fs.appendFileSync(env.GITHUB_STEP_SUMMARY, summary, "utf8");
+          for (const annotation of formatAnnotations(input)) console.log(annotation);
+          console.log(`diff-hygiene verdict: ${passed ? "PASS" : "FAIL"}`);
+          if (!passed) process.exit(1);
+          JS
