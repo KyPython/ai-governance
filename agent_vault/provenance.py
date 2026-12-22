@@ -34,6 +34,7 @@ import time
 import unicodedata
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, TypeGuard
 
 from agent_vault.token import (
@@ -174,32 +175,45 @@ _RECEIPT_INT_FIELDS: tuple[str, ...] = (
 _RECEIPT_ALL_PAYLOAD_FIELDS = frozenset((*_RECEIPT_STRING_FIELDS, *_RECEIPT_INT_FIELDS))
 _RECEIPT_ALLOWED_BINDING_KEYS = frozenset(_RECEIPT_BOUND_FIELDS)
 
-_OSA_STRING_FIELDS: tuple[str, ...] = (
+_OSA_REQUIRED_STRING_FIELDS: tuple[str, ...] = (
     "purpose",
-    "key_id",
-    "record_id",
     "repository",
-    "task_id",
-    "revision",
+    "spec_sha",
     "stage",
     "decision",
     "nonce",
 )
 
-_OSA_INT_FIELDS: tuple[str, ...] = (
+_OSA_OPTIONAL_STRING_FIELDS: tuple[str, ...] = (
+    "record_id",
+    "task_id",
+)
+
+_OSA_REQUIRED_INT_FIELDS: tuple[str, ...] = (
+    "version",
     "issue",
+)
+
+_OSA_TIMESTAMP_FIELDS: tuple[str, ...] = (
     "issued_at",
     "expires_at",
 )
 
-_OSA_BOOL_FIELDS: tuple[str, ...] = (
-    "human_origin",
-    "self_issued_by_agent",
+_OSA_REQUIRED_PAYLOAD_FIELDS = frozenset(
+    (
+        *_OSA_REQUIRED_STRING_FIELDS,
+        *_OSA_REQUIRED_INT_FIELDS,
+        *_OSA_TIMESTAMP_FIELDS,
+        "permitted",
+    )
 )
 
 _OSA_ALL_PAYLOAD_FIELDS = frozenset(
-    (*_OSA_STRING_FIELDS, *_OSA_INT_FIELDS, *_OSA_BOOL_FIELDS)
+    (*_OSA_REQUIRED_PAYLOAD_FIELDS, *_OSA_OPTIONAL_STRING_FIELDS)
 )
+
+_OSA_RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+_OSA_OP_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 
 _PROTECTED_DIR_PREFIXES: tuple[str, ...] = (
     "specs",
@@ -462,20 +476,116 @@ def _validate_receipt_payload(payload: Any) -> str | None:
     return None
 
 
+def _parse_osa_timestamp(value: Any) -> int | None:
+    if _is_strict_int(value):
+        return value if value > 0 else None
+    if _is_utf8_str(value) and _OSA_RFC3339_UTC_RE.fullmatch(value):
+        try:
+            dt = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=UTC
+            )
+        except ValueError:
+            return None
+        ts = int(dt.timestamp())
+        return ts if ts > 0 else None
+    return None
+
+
+def _validate_osa_path_glob(pattern: Any) -> str | None:
+    if not _is_clean_field_str(pattern):
+        return "permitted path glob must be a clean non-empty string"
+    if "\\" in pattern or pattern.startswith("/") or pattern.endswith("/"):
+        return "permitted path glob must be a clean relative POSIX path"
+    if any(unicodedata.category(ch) == "Zs" for ch in pattern):
+        return "permitted path glob must not contain whitespace"
+    segments = pattern.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        return "permitted path glob must not contain empty, '.', or '..' segments"
+    if "*" in segments[0] or "?" in segments[0]:
+        return "permitted path glob must start with a concrete non-wildcard path segment"
+    for seg in segments:
+        if seg != "**" and "**" in seg:
+            return "permitted path glob '**' must occupy an entire path segment"
+    return None
+
+
+def _match_glob_segment(path_seg: str, glob_seg: str) -> bool:
+    regex_parts = [
+        "[^/]*" if ch == "*" else "[^/]" if ch == "?" else re.escape(ch)
+        for ch in glob_seg
+    ]
+    return re.fullmatch("".join(regex_parts), path_seg) is not None
+
+
+def _match_path_glob(normalized_path: str, pattern: str) -> bool:
+    p_segs = normalized_path.split("/")
+    g_segs = pattern.split("/")
+    memo: dict[tuple[int, int], bool] = {}
+
+    def _dp(pi: int, gi: int) -> bool:
+        key = (pi, gi)
+        if key in memo:
+            return memo[key]
+        if gi == len(g_segs):
+            res = pi == len(p_segs)
+        elif g_segs[gi] == "**":
+            if gi == len(g_segs) - 1:
+                res = pi < len(p_segs)
+            else:
+                res = _dp(pi, gi + 1) or (pi < len(p_segs) and _dp(pi + 1, gi))
+        elif pi == len(p_segs):
+            res = False
+        else:
+            res = _match_glob_segment(p_segs[pi], g_segs[gi]) and _dp(pi + 1, gi + 1)
+        memo[key] = res
+        return res
+
+    return _dp(0, 0)
+
+
+def _validate_osa_permitted(permitted: Any) -> str | None:
+    if not isinstance(permitted, (list, tuple)) or not permitted:
+        return "permitted must be a non-empty list of scope rules"
+    for entry in permitted:
+        if not isinstance(entry, Mapping):
+            return "each permitted entry must be a JSON object"
+        if set(entry.keys()) != {"paths", "ops"}:
+            return "each permitted entry must have exact keys 'paths' and 'ops'"
+        paths = entry["paths"]
+        ops = entry["ops"]
+        if not isinstance(paths, (list, tuple)) or not paths:
+            return "permitted.paths must be a non-empty list"
+        for pattern in paths:
+            err = _validate_osa_path_glob(pattern)
+            if err is not None:
+                return err
+        if not isinstance(ops, (list, tuple)) or not ops:
+            return "permitted.ops must be a non-empty list"
+        for op in ops:
+            if not _is_clean_field_str(op) or not _OSA_OP_RE.fullmatch(op):
+                return f"invalid permitted operation: {op!r}"
+    return None
+
+
 def _validate_osa_payload(payload: Any) -> str | None:
     if not isinstance(payload, Mapping):
         return "OSA payload must be a JSON object"
-    if set(payload.keys()) != _OSA_ALL_PAYLOAD_FIELDS:
-        return "OSA payload keys do not match exact schema"
-    for field in _OSA_STRING_FIELDS:
+    keys = set(payload.keys())
+    if not _OSA_REQUIRED_PAYLOAD_FIELDS.issubset(keys):
+        return "OSA payload missing required OSA-1.1 fields"
+    if not keys.issubset(_OSA_ALL_PAYLOAD_FIELDS):
+        return "OSA payload contains unknown fields"
+    for field in _OSA_REQUIRED_STRING_FIELDS:
         if not _is_clean_field_str(payload[field]):
             return f"missing or invalid string field: {field}"
-    for field in _OSA_INT_FIELDS:
+    for field in _OSA_OPTIONAL_STRING_FIELDS:
+        if field in payload and not _is_clean_field_str(payload[field]):
+            return f"invalid optional string field: {field}"
+    for field in _OSA_REQUIRED_INT_FIELDS:
         if not _is_strict_int(payload[field]):
             return f"missing or invalid integer field: {field}"
-    for field in _OSA_BOOL_FIELDS:
-        if type(payload[field]) is not bool:
-            return f"missing or invalid boolean field: {field}"
+    if payload["version"] != 1:
+        return "version must be 1"
     if payload["purpose"] != "stage-approval":
         return "purpose must be stage-approval"
     if payload["decision"] != "APPROVE":
@@ -484,16 +594,23 @@ def _validate_osa_payload(payload: Any) -> str | None:
         return "stage must be one of G0 through G6"
     if payload["issue"] <= 0:
         return "issue must be a positive integer"
-    if payload["issued_at"] <= 0:
-        return "issued_at must be a positive Unix timestamp"
-    if payload["expires_at"] <= payload["issued_at"]:
+    issued_ts = _parse_osa_timestamp(payload["issued_at"])
+    expires_ts = _parse_osa_timestamp(payload["expires_at"])
+    if issued_ts is None:
+        return "issued_at must be a positive Unix timestamp or UTC RFC 3339 Z string"
+    if expires_ts is None:
+        return "expires_at must be a positive Unix timestamp or UTC RFC 3339 Z string"
+    if expires_ts <= issued_ts:
         return "expires_at must be greater than issued_at"
-    if payload["expires_at"] - payload["issued_at"] > MAX_TTL_SECONDS:
+    if expires_ts - issued_ts > MAX_TTL_SECONDS:
         return "approval lifetime exceeds maximum allowed TTL"
     if not _REPO_RE.fullmatch(payload["repository"]):
         return "repository must match owner/name"
-    if not _SHA_RE.fullmatch(payload["revision"]):
-        return "revision must be a full lowercase hex commit SHA"
+    if not _SHA_RE.fullmatch(payload["spec_sha"]):
+        return "spec_sha must be a full lowercase hex commit or tree SHA"
+    permitted_err = _validate_osa_permitted(payload["permitted"])
+    if permitted_err is not None:
+        return permitted_err
     return None
 
 
@@ -738,26 +855,36 @@ def create_provenance_receipt(
 def create_owner_approval_record(
     fields: Mapping[str, Any],
     private_key: bytes,
+    *,
+    key_id: str = "ky-owner",
 ) -> dict[str, Any]:
-    """Create a domain-separated Ed25519-signed OSA approval fixture (EDR-ID-04.1, OSA-6.4).
+    """Create a domain-separated Ed25519-signed OSA-1.1 approval fixture (EDR-ID-04.1, OSA-6.4).
 
     Intended exclusively for isolated unit/regression tests using throwaway keys.
     Real owner approvals are signed offline on Ky's dedicated device/hardware key.
     """
+    if not _is_clean_field_str(key_id):
+        raise ValueError("key_id must be a clean non-empty string")
     if not isinstance(private_key, (bytes, bytearray)) or len(private_key) != 32:
         raise ValueError("private_key must be 32 bytes")
     err = _validate_osa_payload(fields)
     if err is not None:
         raise ValueError(err)
 
-    payload = {
-        key: fields[key]
-        for key in (*_OSA_STRING_FIELDS, *_OSA_INT_FIELDS, *_OSA_BOOL_FIELDS)
-    }
+    payload: dict[str, Any] = {}
+    for key in sorted(fields.keys()):
+        if key == "permitted":
+            payload[key] = [
+                {"paths": list(entry["paths"]), "ops": list(entry["ops"])}
+                for entry in fields["permitted"]
+            ]
+        else:
+            payload[key] = fields[key]
     signing_input = OSA_APPROVAL_DOMAIN_PREFIX + _canonical_json_bytes(payload)
     signature = ed25519_sign(bytes(private_key), signing_input)
     return {
         "schema": "osa-owner-approval@v1",
+        "key_id": key_id,
         "payload": payload,
         "signature": _b64url_encode(signature),
     }
@@ -876,9 +1003,11 @@ def verify_owner_authorization(
     approval_source: str | None,
     expected_repository: str,
     expected_issue: int,
-    expected_task_id: str,
-    expected_revision: str,
+    expected_spec_sha: str,
     expected_stage: str,
+    attempted_paths: Collection[str],
+    attempted_operations: Collection[str],
+    expected_task_id: str | None = None,
     approval_record: Any = None,
     pinned_owner_keys: Mapping[str, bytes] | None = None,
     revoked_record_ids: Collection[str] = (),
@@ -886,13 +1015,15 @@ def verify_owner_authorization(
     consumed_nonces: Collection[str] = (),
     now: int | None = None,
 ) -> OwnerAuthResult:
-    """Verify owner authorization through a cryptographically checked OSA channel (EDR-ID-04.1).
+    """Verify owner authorization through an OSA-1.1 / OSA-4.4 conformant channel (EDR-ID-04.1).
 
     Rejects KyPython commits, GitHub comments, PR author/body/label metadata,
     model assertions, agent-held PATs, and AIV vault tokens. Holds with
-    ``UNVERIFIABLE_APPROVER`` whenever the ``B1`` channel is unavailable. Never
-    claims pinned-key verification without verifying a real cryptographic
-    signature over canonical bytes using ``OSA_APPROVAL_DOMAIN_PREFIX``.
+    ``UNVERIFIABLE_APPROVER`` whenever the ``B1`` channel is unavailable.
+    Verifies the Ed25519 signature over canonical bytes BEFORE parsing/validating
+    the OSA-1.1 payload (OSA-1.2, OSA-4.4), then enforces repository, issue,
+    ``spec_sha``, stage, optional ``task_id``, and signed ``permitted`` path and
+    operation bounds (OSA-1.4, A14) with honest OSA-7.1 wording.
     """
     normalized_source = (
         approval_source.strip().lower() if _is_utf8_str(approval_source) else None
@@ -939,17 +1070,51 @@ def verify_owner_authorization(
         )
     if (
         not _is_clean_field_str(expected_repository)
+        or not _REPO_RE.fullmatch(expected_repository)
         or not _is_strict_int(expected_issue)
         or expected_issue <= 0
-        or not _is_clean_field_str(expected_task_id)
-        or not _is_clean_field_str(expected_revision)
+        or not _is_clean_field_str(expected_spec_sha)
+        or not _SHA_RE.fullmatch(expected_spec_sha)
         or not _is_clean_field_str(expected_stage)
+        or expected_stage not in _OSA_STAGES
+        or (expected_task_id is not None and not _is_clean_field_str(expected_task_id))
     ):
         return OwnerAuthResult(
             authorized=False,
             status="DENY",
             reason="INVALID_EXPECTED_SUBJECT",
         )
+
+    if (
+        not _is_safe_string_collection(attempted_paths)
+        or not attempted_paths
+        or not _is_safe_string_collection(attempted_operations)
+        or not attempted_operations
+    ):
+        return OwnerAuthResult(
+            authorized=False,
+            status="DENY",
+            reason="INVALID_EXPECTED_SUBJECT",
+        )
+    normalized_attempted_paths: list[str] = []
+    for raw_path in attempted_paths:
+        norm_path = _normalize_relative_path(raw_path)
+        if norm_path is None:
+            return OwnerAuthResult(
+                authorized=False,
+                status="DENY",
+                reason="INVALID_EXPECTED_SUBJECT",
+            )
+        normalized_attempted_paths.append(norm_path)
+    normalized_attempted_ops: list[str] = []
+    for raw_op in attempted_operations:
+        if not _is_clean_field_str(raw_op) or not _OSA_OP_RE.fullmatch(raw_op):
+            return OwnerAuthResult(
+                authorized=False,
+                status="DENY",
+                reason="INVALID_EXPECTED_SUBJECT",
+            )
+        normalized_attempted_ops.append(raw_op)
 
     if not isinstance(approval_record, Mapping):
         return OwnerAuthResult(
@@ -963,7 +1128,7 @@ def verify_owner_authorization(
             status="DENY",
             reason="OWNER_SIGNATURE_MISSING",
         )
-    if set(approval_record.keys()) != {"schema", "payload", "signature"}:
+    if set(approval_record.keys()) != {"schema", "key_id", "payload", "signature"}:
         return OwnerAuthResult(
             authorized=False,
             status="DENY",
@@ -976,17 +1141,8 @@ def verify_owner_authorization(
             reason="OWNER_SIGNATURE_INVALID",
         )
 
-    payload = approval_record.get("payload")
-    if _validate_osa_payload(payload) is not None:
-        return OwnerAuthResult(
-            authorized=False,
-            status="DENY",
-            reason="OWNER_SIGNATURE_INVALID",
-        )
-    assert isinstance(payload, Mapping)
-
-    key_id = payload["key_id"]
-    if key_id not in pinned_owner_keys:
+    key_id = approval_record.get("key_id")
+    if not _is_clean_field_str(key_id) or key_id not in pinned_owner_keys:
         return OwnerAuthResult(
             authorized=False,
             status="DENY",
@@ -1009,11 +1165,32 @@ def verify_owner_authorization(
             reason="OWNER_SIGNATURE_INVALID",
         )
 
-    canonical_payload = {
-        key: payload[key]
-        for key in (*_OSA_STRING_FIELDS, *_OSA_INT_FIELDS, *_OSA_BOOL_FIELDS)
-    }
-    signing_input = OSA_APPROVAL_DOMAIN_PREFIX + _canonical_json_bytes(canonical_payload)
+    # OSA-1.2 & OSA-4.4: verify cryptographic signature over exact bytes BEFORE parsing/validating payload.
+    raw_payload = approval_record.get("payload")
+    raw_was_serialized = False
+    if isinstance(raw_payload, (bytes, bytearray)):
+        raw_payload_bytes = bytes(raw_payload)
+        raw_was_serialized = True
+    elif _is_utf8_str(raw_payload):
+        raw_payload_bytes = raw_payload.encode("utf-8")
+        raw_was_serialized = True
+    elif isinstance(raw_payload, Mapping):
+        try:
+            raw_payload_bytes = _canonical_json_bytes(raw_payload)
+        except (TypeError, ValueError):
+            return OwnerAuthResult(
+                authorized=False,
+                status="DENY",
+                reason="OWNER_SIGNATURE_INVALID",
+            )
+    else:
+        return OwnerAuthResult(
+            authorized=False,
+            status="DENY",
+            reason="OWNER_SIGNATURE_INVALID",
+        )
+
+    signing_input = OSA_APPROVAL_DOMAIN_PREFIX + raw_payload_bytes
     if not _ed25519_verify_strict(bytes(owner_pub), signing_input, signature):
         return OwnerAuthResult(
             authorized=False,
@@ -1021,24 +1198,36 @@ def verify_owner_authorization(
             reason="OWNER_SIGNATURE_INVALID",
         )
 
-    if payload["self_issued_by_agent"] is not False:
+    if raw_was_serialized:
+        try:
+            payload: Any = json.loads(raw_payload_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return OwnerAuthResult(
+                authorized=False,
+                status="DENY",
+                reason="OWNER_SIGNATURE_INVALID",
+            )
+        if not isinstance(payload, Mapping) or _canonical_json_bytes(payload) != raw_payload_bytes:
+            return OwnerAuthResult(
+                authorized=False,
+                status="DENY",
+                reason="OWNER_SIGNATURE_INVALID",
+            )
+    else:
+        payload = raw_payload
+
+    if _validate_osa_payload(payload) is not None:
         return OwnerAuthResult(
             authorized=False,
             status="DENY",
-            reason="AGENT_SELF_ISSUED_APPROVAL",
+            reason="OWNER_SIGNATURE_INVALID",
         )
-    if payload["human_origin"] is not True:
-        return OwnerAuthResult(
-            authorized=False,
-            status="DENY",
-            reason="UNVERIFIED_HUMAN_ORIGIN",
-        )
+    assert isinstance(payload, Mapping)
 
     if (
         not _const_time_str_eq(payload["repository"], expected_repository)
         or payload["issue"] != expected_issue
-        or not _const_time_str_eq(payload["task_id"], expected_task_id)
-        or not _const_time_str_eq(payload["revision"], expected_revision)
+        or not _const_time_str_eq(payload["spec_sha"], expected_spec_sha)
         or not _const_time_str_eq(payload["stage"], expected_stage)
     ):
         return OwnerAuthResult(
@@ -1046,15 +1235,50 @@ def verify_owner_authorization(
             status="DENY",
             reason="OWNER_SIGNATURE_WRONG_SUBJECT",
         )
+    if expected_task_id is not None and (
+        "task_id" not in payload
+        or not _const_time_str_eq(payload["task_id"], expected_task_id)
+    ):
+        return OwnerAuthResult(
+            authorized=False,
+            status="DENY",
+            reason="OWNER_SIGNATURE_WRONG_SUBJECT",
+        )
 
+    # OSA-1.4 & OSA-4.4: every attempted (path, operation) pair must be covered by a SINGLE signed permitted rule.
+    permitted_rules = payload["permitted"]
+    for norm_path in normalized_attempted_paths:
+        for op in normalized_attempted_ops:
+            covered = any(
+                op in rule["ops"]
+                and any(_match_path_glob(norm_path, pattern) for pattern in rule["paths"])
+                for rule in permitted_rules
+            )
+            if not covered:
+                return OwnerAuthResult(
+                    authorized=False,
+                    status="DENY",
+                    reason="OWNER_SIGNATURE_WRONG_SUBJECT",
+                )
+
+    issued_ts = _parse_osa_timestamp(payload["issued_at"])
+    expires_ts = _parse_osa_timestamp(payload["expires_at"])
+    assert issued_ts is not None and expires_ts is not None
     current = now if now is not None else int(time.time())
-    if current < payload["issued_at"] or current >= payload["expires_at"]:
+    if current < issued_ts or current >= expires_ts:
         return OwnerAuthResult(
             authorized=False,
             status="DENY",
             reason="OWNER_SIGNATURE_EXPIRED",
         )
-    if payload["record_id"] in revoked_record_ids or payload["nonce"] in revoked_nonces:
+
+    canonical_record_digest = "sha256:" + hashlib.sha256(raw_payload_bytes).hexdigest()
+    explicit_record_id = payload.get("record_id")
+    if (
+        (explicit_record_id is not None and explicit_record_id in revoked_record_ids)
+        or canonical_record_digest in revoked_record_ids
+        or payload["nonce"] in revoked_nonces
+    ):
         return OwnerAuthResult(
             authorized=False,
             status="DENY",
@@ -1265,12 +1489,15 @@ def evaluate_authenticated_spec_submission(
     if not _is_valid_spec_target_path(expected_binding.get("target")):
         return _reject("NON_SPEC_TARGET")
 
-    if artifact_bytes is not None:
-        if not isinstance(artifact_bytes, (bytes, bytearray)):
-            return _reject("ARTIFACT_DIGEST_MISMATCH")
-        actual_digest = "sha256:" + hashlib.sha256(bytes(artifact_bytes)).hexdigest()
-        if not _const_time_str_eq(actual_digest, expected_binding.get("artifact_digest")):
-            return _reject("ARTIFACT_DIGEST_MISMATCH")
+    if artifact_bytes is None:
+        return _reject("ARTIFACT_MISSING")
+    if not isinstance(artifact_bytes, (bytes, bytearray)):
+        return _reject("ARTIFACT_INVALID")
+    if len(artifact_bytes) == 0:
+        return _reject("ARTIFACT_MISSING")
+    actual_digest = "sha256:" + hashlib.sha256(bytes(artifact_bytes)).hexdigest()
+    if not _const_time_str_eq(actual_digest, expected_binding.get("artifact_digest")):
+        return _reject("ARTIFACT_DIGEST_MISMATCH")
 
     verified = verify_provenance_receipt(
         receipt,

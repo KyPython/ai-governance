@@ -106,22 +106,26 @@ def _sample_expected_binding() -> dict:
     }
 
 
-def _sample_osa_fields(key_id: str = "ky-owner") -> dict:
+def _sample_osa_fields() -> dict:
     return {
         "purpose": "stage-approval",
-        "key_id": key_id,
+        "version": 1,
         "record_id": "osa-20261221-001",
         "repository": "KyPython/ai-governance",
         "issue": 225,
         "task_id": "edr-task-6",
-        "revision": SAMPLE_SHA,
+        "spec_sha": SAMPLE_SHA,
         "stage": "G2",
         "decision": "APPROVE",
+        "permitted": [
+            {
+                "paths": ["specs/engineering-decision-retention/**"],
+                "ops": ["add", "modify"],
+            }
+        ],
         "issued_at": NOW - 30,
         "expires_at": NOW + 600,
         "nonce": "osa-nonce-0001",
-        "human_origin": True,
-        "self_issued_by_agent": False,
     }
 
 
@@ -550,12 +554,14 @@ class TestEdrIdentityProvenance(unittest.TestCase):
         )
 
     def test_EDR_ID_04_owner_auth_rejects_substitutes_and_holds_when_b1_unavailable(self):
-        """EDR-ID-04.1: Rejects KyPython substitutes; requires real OSA signature; holds on B1."""
+        """EDR-ID-04.1: Rejects KyPython substitutes; requires OSA-1.1 schema/scope + signature; holds on B1."""
         owner_priv, owner_pub = generate_keypair()
         agent_priv, _agent_pub = generate_keypair()
         pinned_keys = {"ky-owner": owner_pub}
         osa_fields = _sample_osa_fields()
-        signed_osa = create_owner_approval_record(osa_fields, owner_priv)
+        signed_osa = create_owner_approval_record(osa_fields, owner_priv, key_id="ky-owner")
+        valid_paths = ("specs/engineering-decision-retention/requirements.md",)
+        valid_ops = ("add", "modify")
 
         forbidden_substitutes = [
             "kypython_commit",
@@ -582,9 +588,11 @@ class TestEdrIdentityProvenance(unittest.TestCase):
                         approval_source=sub,
                         expected_repository="KyPython/ai-governance",
                         expected_issue=225,
-                        expected_task_id="edr-task-6",
-                        expected_revision=SAMPLE_SHA,
+                        expected_spec_sha=SAMPLE_SHA,
                         expected_stage="G2",
+                        attempted_paths=valid_paths,
+                        attempted_operations=valid_ops,
+                        expected_task_id="edr-task-6",
                         approval_record=signed_osa,
                         pinned_owner_keys=pinned_keys,
                         now=NOW,
@@ -599,9 +607,11 @@ class TestEdrIdentityProvenance(unittest.TestCase):
             approval_source="osa_signed_channel",
             expected_repository="KyPython/ai-governance",
             expected_issue=225,
-            expected_task_id="edr-task-6",
-            expected_revision=SAMPLE_SHA,
+            expected_spec_sha=SAMPLE_SHA,
             expected_stage="G2",
+            attempted_paths=valid_paths,
+            attempted_operations=valid_ops,
+            expected_task_id="edr-task-6",
             approval_record=signed_osa,
             pinned_owner_keys=pinned_keys,
             now=NOW,
@@ -611,16 +621,18 @@ class TestEdrIdentityProvenance(unittest.TestCase):
         self.assertEqual(b1_hold.reason, "UNVERIFIABLE_APPROVER")
 
         # Agent-forged signature (signed with unpinned agent key) is denied.
-        forged_osa = create_owner_approval_record(osa_fields, agent_priv)
+        forged_osa = create_owner_approval_record(osa_fields, agent_priv, key_id="ky-owner")
         self.assertEqual(
             verify_owner_authorization(
                 channel_available=True,
                 approval_source="osa_signed_channel",
                 expected_repository="KyPython/ai-governance",
                 expected_issue=225,
-                expected_task_id="edr-task-6",
-                expected_revision=SAMPLE_SHA,
+                expected_spec_sha=SAMPLE_SHA,
                 expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=valid_ops,
+                expected_task_id="edr-task-6",
                 approval_record=forged_osa,
                 pinned_owner_keys=pinned_keys,
                 now=NOW,
@@ -628,35 +640,40 @@ class TestEdrIdentityProvenance(unittest.TestCase):
             "OWNER_SIGNATURE_INVALID",
         )
 
-        # Agent-self-issued record even if signed is denied.
-        self_issued_fields = dict(osa_fields, human_origin=False, self_issued_by_agent=True)
-        self_issued = create_owner_approval_record(self_issued_fields, owner_priv)
+        # Unpinned key_id in record fails with KEY_UNPINNED (OSA-4.4).
+        unknown_key_osa = create_owner_approval_record(
+            osa_fields, agent_priv, key_id="agent-unpinned-key"
+        )
         self.assertEqual(
             verify_owner_authorization(
                 channel_available=True,
                 approval_source="osa_signed_channel",
                 expected_repository="KyPython/ai-governance",
                 expected_issue=225,
-                expected_task_id="edr-task-6",
-                expected_revision=SAMPLE_SHA,
+                expected_spec_sha=SAMPLE_SHA,
                 expected_stage="G2",
-                approval_record=self_issued,
+                attempted_paths=valid_paths,
+                attempted_operations=valid_ops,
+                expected_task_id="edr-task-6",
+                approval_record=unknown_key_osa,
                 pinned_owner_keys=pinned_keys,
                 now=NOW,
             ).reason,
-            "AGENT_SELF_ISSUED_APPROVAL",
+            "KEY_UNPINNED",
         )
 
-        # Missing pinned keys, missing record, wrong subject, expired, revoked, replayed all denied.
+        # Missing pinned keys, missing record, unsigned record fail closed.
         self.assertEqual(
             verify_owner_authorization(
                 channel_available=True,
                 approval_source="osa_signed_channel",
                 expected_repository="KyPython/ai-governance",
                 expected_issue=225,
-                expected_task_id="edr-task-6",
-                expected_revision=SAMPLE_SHA,
+                expected_spec_sha=SAMPLE_SHA,
                 expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=valid_ops,
+                expected_task_id="edr-task-6",
                 approval_record=signed_osa,
                 pinned_owner_keys={},
                 now=NOW,
@@ -669,16 +686,17 @@ class TestEdrIdentityProvenance(unittest.TestCase):
                 approval_source="osa_signed_channel",
                 expected_repository="KyPython/ai-governance",
                 expected_issue=225,
-                expected_task_id="edr-task-6",
-                expected_revision=SAMPLE_SHA,
+                expected_spec_sha=SAMPLE_SHA,
                 expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=valid_ops,
+                expected_task_id="edr-task-6",
                 approval_record=None,
                 pinned_owner_keys=pinned_keys,
                 now=NOW,
             ).reason,
             "OWNER_SIGNATURE_MISSING",
         )
-        # Unsigned OSA record dict with empty signature reports OWNER_SIGNATURE_MISSING (L-N3).
         unsigned_osa = dict(signed_osa, signature="")
         self.assertEqual(
             verify_owner_authorization(
@@ -686,32 +704,101 @@ class TestEdrIdentityProvenance(unittest.TestCase):
                 approval_source="osa_signed_channel",
                 expected_repository="KyPython/ai-governance",
                 expected_issue=225,
-                expected_task_id="edr-task-6",
-                expected_revision=SAMPLE_SHA,
+                expected_spec_sha=SAMPLE_SHA,
                 expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=valid_ops,
+                expected_task_id="edr-task-6",
                 approval_record=unsigned_osa,
                 pinned_owner_keys=pinned_keys,
                 now=NOW,
             ).reason,
             "OWNER_SIGNATURE_MISSING",
         )
-        # Invalid OSA stage outside G0..G6 rejected (L-N3).
-        with self.assertRaises(ValueError):
-            create_owner_approval_record(dict(osa_fields, stage="G99"), owner_priv)
+
+        # Required OSA-1.1 schema fields (version, spec_sha, permitted, stage) enforced strictly.
+        for bad_override in (
+            {"stage": "G99"},
+            {"version": 2},
+            {"version": True},
+            {"permitted": []},
+            {"permitted": [{"paths": ["**"], "ops": ["modify"]}]},
+            {"permitted": [{"paths": ["*"], "ops": ["modify"]}]},
+            {"permitted": [{"paths": ["specs/../roles.yml"], "ops": ["modify"]}]},
+            {"permitted": [{"paths": ["specs/a**b/x.md"], "ops": ["modify"]}]},
+            {"permitted": [{"paths": ["specs/edr/**"], "ops": ["*"]}]},
+            {"permitted": [{"paths": ["specs/edr/**"], "ops": []}]},
+        ):
+            with self.subTest(bad_osa_override=bad_override), self.assertRaises(ValueError):
+                create_owner_approval_record(dict(osa_fields, **bad_override), owner_priv)
+
+        for missing_req in ("version", "spec_sha", "permitted", "nonce", "purpose", "decision"):
+            incomplete = {k: v for k, v in osa_fields.items() if k != missing_req}
+            with self.subTest(missing_osa_field=missing_req), self.assertRaises(ValueError):
+                create_owner_approval_record(incomplete, owner_priv)
+
+        # Wrong spec_sha, wrong stage, out-of-scope path, unauthorized op, and cross-rule mixing denied (OSA-1.4, A14).
         self.assertEqual(
             verify_owner_authorization(
                 channel_available=True,
                 approval_source="osa_signed_channel",
                 expected_repository="KyPython/ai-governance",
                 expected_issue=225,
-                expected_task_id="edr-task-6",
-                expected_revision="1" * 40,
+                expected_spec_sha="1" * 40,
                 expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=valid_ops,
+                expected_task_id="edr-task-6",
                 approval_record=signed_osa,
                 pinned_owner_keys=pinned_keys,
                 now=NOW,
             ).reason,
             "OWNER_SIGNATURE_WRONG_SUBJECT",
+        )
+        # A14: touching .github/workflows/ outside permitted specs/<slug>/** is denied.
+        self.assertEqual(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=(".github/workflows/governance.yml",),
+                attempted_operations=("modify",),
+                expected_task_id="edr-task-6",
+                approval_record=signed_osa,
+                pinned_owner_keys=pinned_keys,
+                now=NOW,
+            ).reason,
+            "OWNER_SIGNATURE_WRONG_SUBJECT",
+        )
+        # A14: deleting when only add/modify permitted is denied.
+        self.assertEqual(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=("delete",),
+                expected_task_id="edr-task-6",
+                approval_record=signed_osa,
+                pinned_owner_keys=pinned_keys,
+                now=NOW,
+            ).reason,
+            "OWNER_SIGNATURE_WRONG_SUBJECT",
+        )
+        # Single '*' must NOT cross '/' directory boundaries.
+        single_star_osa = create_owner_approval_record(
+            dict(
+                osa_fields,
+                permitted=[{"paths": ["specs/engineering-decision-retention/*"], "ops": ["modify"]}],
+            ),
+            owner_priv,
+            key_id="ky-owner",
         )
         self.assertEqual(
             verify_owner_authorization(
@@ -719,9 +806,84 @@ class TestEdrIdentityProvenance(unittest.TestCase):
                 approval_source="osa_signed_channel",
                 expected_repository="KyPython/ai-governance",
                 expected_issue=225,
-                expected_task_id="edr-task-6",
-                expected_revision=SAMPLE_SHA,
+                expected_spec_sha=SAMPLE_SHA,
                 expected_stage="G2",
+                attempted_paths=("specs/engineering-decision-retention/nested/file.md",),
+                attempted_operations=("modify",),
+                expected_task_id="edr-task-6",
+                approval_record=single_star_osa,
+                pinned_owner_keys=pinned_keys,
+                now=NOW,
+            ).reason,
+            "OWNER_SIGNATURE_WRONG_SUBJECT",
+        )
+        # Cross-rule mixing (path from rule 1 + op from rule 2) must be denied.
+        multi_rule_osa = create_owner_approval_record(
+            dict(
+                osa_fields,
+                permitted=[
+                    {"paths": ["specs/engineering-decision-retention/**"], "ops": ["add"]},
+                    {"paths": ["tests/test_edr_identity_provenance.py"], "ops": ["modify"]},
+                ],
+            ),
+            owner_priv,
+            key_id="ky-owner",
+        )
+        self.assertEqual(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=("specs/engineering-decision-retention/requirements.md",),
+                attempted_operations=("modify",),
+                expected_task_id="edr-task-6",
+                approval_record=multi_rule_osa,
+                pinned_owner_keys=pinned_keys,
+                now=NOW,
+            ).reason,
+            "OWNER_SIGNATURE_WRONG_SUBJECT",
+        )
+        # Empty or missing attempted_paths / attempted_operations fails closed.
+        for bad_paths, bad_ops in (
+            ((), ("modify",)),
+            (valid_paths, ()),
+            (("specs/../roles.yml",), ("modify",)),
+            (valid_paths, ("*",)),
+        ):
+            with self.subTest(bad_paths=bad_paths, bad_ops=bad_ops):
+                self.assertEqual(
+                    verify_owner_authorization(
+                        channel_available=True,
+                        approval_source="osa_signed_channel",
+                        expected_repository="KyPython/ai-governance",
+                        expected_issue=225,
+                        expected_spec_sha=SAMPLE_SHA,
+                        expected_stage="G2",
+                        attempted_paths=bad_paths,
+                        attempted_operations=bad_ops,
+                        expected_task_id="edr-task-6",
+                        approval_record=signed_osa,
+                        pinned_owner_keys=pinned_keys,
+                        now=NOW,
+                    ).reason,
+                    "INVALID_EXPECTED_SUBJECT",
+                )
+
+        # Expired, revoked, and replayed records fail with exact OSA-4.3 reasons.
+        self.assertEqual(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=valid_ops,
+                expected_task_id="edr-task-6",
                 approval_record=signed_osa,
                 pinned_owner_keys=pinned_keys,
                 now=osa_fields["expires_at"],
@@ -734,9 +896,11 @@ class TestEdrIdentityProvenance(unittest.TestCase):
                 approval_source="osa_signed_channel",
                 expected_repository="KyPython/ai-governance",
                 expected_issue=225,
-                expected_task_id="edr-task-6",
-                expected_revision=SAMPLE_SHA,
+                expected_spec_sha=SAMPLE_SHA,
                 expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=valid_ops,
+                expected_task_id="edr-task-6",
                 approval_record=signed_osa,
                 pinned_owner_keys=pinned_keys,
                 revoked_record_ids={osa_fields["record_id"]},
@@ -750,9 +914,11 @@ class TestEdrIdentityProvenance(unittest.TestCase):
                 approval_source="osa_signed_channel",
                 expected_repository="KyPython/ai-governance",
                 expected_issue=225,
-                expected_task_id="edr-task-6",
-                expected_revision=SAMPLE_SHA,
+                expected_spec_sha=SAMPLE_SHA,
                 expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=valid_ops,
+                expected_task_id="edr-task-6",
                 approval_record=signed_osa,
                 pinned_owner_keys=pinned_keys,
                 consumed_nonces={osa_fields["nonce"]},
@@ -769,9 +935,11 @@ class TestEdrIdentityProvenance(unittest.TestCase):
                 approval_source="osa_signed_channel",
                 expected_repository="KyPython/ai-governance",
                 expected_issue=225,
-                expected_task_id="edr-task-6",
-                expected_revision=SAMPLE_SHA,
+                expected_spec_sha=SAMPLE_SHA,
                 expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=valid_ops,
+                expected_task_id="edr-task-6",
                 approval_record=edr_receipt,
                 pinned_owner_keys=pinned_keys,
                 now=NOW,
@@ -779,15 +947,136 @@ class TestEdrIdentityProvenance(unittest.TestCase):
             "OWNER_SIGNATURE_INVALID",
         )
 
-        # Valid cryptographically signed OSA record succeeds with honest OSA-7.1 wording.
+        # Pure canonical 11-field OSA-1.1 record with RFC 3339 Z timestamps passes (OSA-1.1, design.md).
+        pure_osa_fields = {
+            "purpose": "stage-approval",
+            "version": 1,
+            "repository": "KyPython/ai-governance",
+            "issue": 225,
+            "spec_sha": SAMPLE_SHA,
+            "stage": "G2",
+            "decision": "APPROVE",
+            "permitted": [
+                {
+                    "paths": ["specs/engineering-decision-retention/**"],
+                    "ops": ["add", "modify"],
+                }
+            ],
+            "issued_at": "2026-12-21T00:00:00Z",
+            "expires_at": "2026-12-21T01:00:00Z",
+            "nonce": "osa-rfc3339-nonce-0001",
+        }
+        pure_signed_osa = create_owner_approval_record(
+            pure_osa_fields, owner_priv, key_id="ky-owner"
+        )
+        pure_now = 1797811800  # 2026-12-21T00:10:00Z
+        pure_res = verify_owner_authorization(
+            channel_available=True,
+            approval_source="osa_signed_channel",
+            expected_repository="KyPython/ai-governance",
+            expected_issue=225,
+            expected_spec_sha=SAMPLE_SHA,
+            expected_stage="G2",
+            attempted_paths=valid_paths,
+            attempted_operations=("modify",),
+            approval_record=pure_signed_osa,
+            pinned_owner_keys=pinned_keys,
+            now=pure_now,
+        )
+        self.assertTrue(pure_res.authorized)
+        self.assertEqual(pure_res.status, "AUTHORIZED")
+        self.assertEqual(pure_res.reason, "signature verified against the key pinned on main")
+
+        # Pure OSA-1.1 record without task_id fails when caller requires expected_task_id.
+        self.assertEqual(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=("modify",),
+                expected_task_id="edr-task-6",
+                approval_record=pure_signed_osa,
+                pinned_owner_keys=pinned_keys,
+                now=pure_now,
+            ).reason,
+            "OWNER_SIGNATURE_WRONG_SUBJECT",
+        )
+
+        # OSA-1.2 byte-exact canonical JSON payload verification + canonical digest revocation.
+        canonical_pure_bytes = json.dumps(
+            pure_signed_osa["payload"],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        bytes_record = dict(pure_signed_osa, payload=canonical_pure_bytes)
+        bytes_res = verify_owner_authorization(
+            channel_available=True,
+            approval_source="osa_signed_channel",
+            expected_repository="KyPython/ai-governance",
+            expected_issue=225,
+            expected_spec_sha=SAMPLE_SHA,
+            expected_stage="G2",
+            attempted_paths=valid_paths,
+            attempted_operations=("modify",),
+            approval_record=bytes_record,
+            pinned_owner_keys=pinned_keys,
+            now=pure_now,
+        )
+        self.assertTrue(bytes_res.authorized)
+
+        canonical_digest = "sha256:" + hashlib.sha256(canonical_pure_bytes).hexdigest()
+        self.assertEqual(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=("modify",),
+                approval_record=bytes_record,
+                pinned_owner_keys=pinned_keys,
+                revoked_record_ids={canonical_digest},
+                now=pure_now,
+            ).reason,
+            "OWNER_SIGNATURE_REVOKED",
+        )
+
+        non_canonical_bytes = json.dumps(pure_signed_osa["payload"], indent=2).encode("utf-8")
+        self.assertEqual(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=("modify",),
+                approval_record=dict(pure_signed_osa, payload=non_canonical_bytes),
+                pinned_owner_keys=pinned_keys,
+                now=pure_now,
+            ).reason,
+            "OWNER_SIGNATURE_INVALID",
+        )
+
+        # Valid cryptographically signed task-bound OSA record succeeds with honest OSA-7.1 wording.
         valid_osa = verify_owner_authorization(
             channel_available=True,
             approval_source="osa_signed_channel",
             expected_repository="KyPython/ai-governance",
             expected_issue=225,
-            expected_task_id="edr-task-6",
-            expected_revision=SAMPLE_SHA,
+            expected_spec_sha=SAMPLE_SHA,
             expected_stage="G2",
+            attempted_paths=valid_paths,
+            attempted_operations=valid_ops,
+            expected_task_id="edr-task-6",
             approval_record=signed_osa,
             pinned_owner_keys=pinned_keys,
             now=NOW,
@@ -1060,6 +1349,25 @@ class TestEdrIdentityProvenance(unittest.TestCase):
         self.assertFalse(stray_standing.identity_binding_accepted)
         self.assertEqual(stray_standing.reason, "STANDING_AUTHOR_NOT_ENROLLED")
 
+        # Omitted, empty, or non-bytes artifact fails closed (EDR-ID-07.1).
+        for bad_art, expected_reason in (
+            (None, "ARTIFACT_MISSING"),
+            (b"", "ARTIFACT_MISSING"),
+            ("not-bytes", "ARTIFACT_INVALID"),
+        ):
+            with self.subTest(bad_artifact=bad_art):
+                missing_art = evaluate_authenticated_spec_submission(
+                    receipt=receipt,
+                    trusted_issuer_keys=trusted_keys,
+                    expected_binding=expected,
+                    enrolled_spec_authors={"kiro-agent[bot]", "KyPython"},
+                    standing_spec_authors={"kiro-agent[bot]", "KyPython"},
+                    artifact_bytes=bad_art,  # type: ignore[arg-type]
+                    now=NOW,
+                )
+                self.assertFalse(missing_art.identity_binding_accepted)
+                self.assertEqual(missing_art.reason, expected_reason)
+
         # Artifact digest mismatch rejected (H6).
         bad_artifact = evaluate_authenticated_spec_submission(
             receipt=receipt,
@@ -1090,6 +1398,7 @@ class TestEdrIdentityProvenance(unittest.TestCase):
                     expected_binding=bad_target_expected,
                     enrolled_spec_authors={"kiro-agent[bot]", "KyPython"},
                     standing_spec_authors={"kiro-agent[bot]", "KyPython"},
+                    artifact_bytes=SAMPLE_ARTIFACT,
                     now=NOW,
                     content_validated=True,
                     independent_review_passed=True,
@@ -1108,12 +1417,13 @@ class TestEdrIdentityProvenance(unittest.TestCase):
             expected_binding=dict(expected, operation="dispatch_code"),
             enrolled_spec_authors={"kiro-agent[bot]", "KyPython"},
             standing_spec_authors={"kiro-agent[bot]", "KyPython"},
+            artifact_bytes=SAMPLE_ARTIFACT,
             now=NOW,
         )
         self.assertFalse(res_bad_op.identity_binding_accepted)
         self.assertEqual(res_bad_op.reason, "NON_SPEC_OPERATION")
 
-        # Non-standing enrolled spec author requires verified SAD delegation (H6).
+        # Non-standing enrolled spec author requires verified SAD delegation (H6) and artifact bytes (EDR-ID-07.1).
         deleg_fields = _sample_receipt_fields()
         deleg_fields["principal"] = "delegated-spec-author"
         deleg_receipt = create_provenance_receipt(deleg_fields, test_priv)
@@ -1124,6 +1434,7 @@ class TestEdrIdentityProvenance(unittest.TestCase):
             expected_binding=deleg_expected,
             enrolled_spec_authors={"kiro-agent[bot]", "KyPython", "delegated-spec-author"},
             standing_spec_authors={"kiro-agent[bot]", "KyPython"},
+            artifact_bytes=SAMPLE_ARTIFACT,
             delegation_verified=False,
             now=NOW,
         )
@@ -1136,6 +1447,7 @@ class TestEdrIdentityProvenance(unittest.TestCase):
             expected_binding=deleg_expected,
             enrolled_spec_authors={"kiro-agent[bot]", "KyPython", "delegated-spec-author"},
             standing_spec_authors={"kiro-agent[bot]", "KyPython"},
+            artifact_bytes=SAMPLE_ARTIFACT,
             delegation_verified=True,
             now=NOW,
         )
@@ -1149,6 +1461,7 @@ class TestEdrIdentityProvenance(unittest.TestCase):
                 trusted_issuer_keys=trusted_keys,
                 expected_binding=expected,
                 enrolled_spec_authors={"*"},
+                artifact_bytes=SAMPLE_ARTIFACT,
                 now=NOW,
             ).reason,
             "WILDCARD_SPEC_AUTHOR_FORBIDDEN",
@@ -1159,6 +1472,7 @@ class TestEdrIdentityProvenance(unittest.TestCase):
                 trusted_issuer_keys=trusted_keys,
                 expected_binding=expected,
                 enrolled_spec_authors="kiro-agent[bot]",  # type: ignore[arg-type]
+                artifact_bytes=SAMPLE_ARTIFACT,
                 now=NOW,
             ).reason,
             "INVALID_SPEC_AUTHOR_LIST",
@@ -1171,6 +1485,7 @@ class TestEdrIdentityProvenance(unittest.TestCase):
             expected_binding=expected,
             enrolled_spec_authors={"KyPython"},
             standing_spec_authors={"KyPython"},
+            artifact_bytes=SAMPLE_ARTIFACT,
             now=NOW,
             content_validated=True,
             independent_review_passed=True,
