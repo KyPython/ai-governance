@@ -44,6 +44,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from agent_vault.provenance import (
+    OSA_APPROVAL_DOMAIN_PREFIX,
     PROVENANCE_TIERS,
     ActorRecord,
     create_owner_approval_record,
@@ -640,7 +641,7 @@ class TestEdrIdentityProvenance(unittest.TestCase):
             "OWNER_SIGNATURE_INVALID",
         )
 
-        # Unpinned key_id in record fails with KEY_UNPINNED (OSA-4.4).
+        # Unpinned/attacker key_id in record against a valid pinned map fails with OWNER_SIGNATURE_INVALID (A2, A9).
         unknown_key_osa = create_owner_approval_record(
             osa_fields, agent_priv, key_id="agent-unpinned-key"
         )
@@ -659,7 +660,46 @@ class TestEdrIdentityProvenance(unittest.TestCase):
                 pinned_owner_keys=pinned_keys,
                 now=NOW,
             ).reason,
+            "OWNER_SIGNATURE_INVALID",
+        )
+
+        # Malformed pinned_owner_keys fails with KEY_UNPINNED at Step 1 even when approval_record is None (A10, OSA-4.4).
+        self.assertEqual(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=valid_ops,
+                expected_task_id="edr-task-6",
+                approval_record=None,
+                pinned_owner_keys={"ky-owner": b"short-bad-key"},
+                now=NOW,
+            ).reason,
             "KEY_UNPINNED",
+        )
+
+        # Dict type confusion in revocation/replay stores fails closed (M5).
+        self.assertEqual(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=valid_ops,
+                expected_task_id="edr-task-6",
+                approval_record=signed_osa,
+                pinned_owner_keys=pinned_keys,
+                consumed_nonces={"k1": osa_fields["nonce"]},  # type: ignore[arg-type]
+                now=NOW,
+            ).reason,
+            "INVALID_REVOCATION_OR_REPLAY_STORE",
         )
 
         # Missing pinned keys, missing record, unsigned record fail closed.
@@ -846,6 +886,127 @@ class TestEdrIdentityProvenance(unittest.TestCase):
             ).reason,
             "OWNER_SIGNATURE_WRONG_SUBJECT",
         )
+        # Case-sensitive POSIX path checks: uppercase bypass denied, backslash denied, mixed-case permitted passes (H1).
+        self.assertEqual(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=("SPECS/ENGINEERING-DECISION-RETENTION/REQUIREMENTS.MD",),
+                attempted_operations=("modify",),
+                expected_task_id="edr-task-6",
+                approval_record=signed_osa,
+                pinned_owner_keys=pinned_keys,
+                now=NOW,
+            ).reason,
+            "OWNER_SIGNATURE_WRONG_SUBJECT",
+        )
+        self.assertEqual(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=(r"specs\engineering-decision-retention\requirements.md",),
+                attempted_operations=("modify",),
+                expected_task_id="edr-task-6",
+                approval_record=signed_osa,
+                pinned_owner_keys=pinned_keys,
+                now=NOW,
+            ).reason,
+            "INVALID_EXPECTED_SUBJECT",
+        )
+        mixed_case_osa = create_owner_approval_record(
+            dict(osa_fields, permitted=[{"paths": ["docs/README.md"], "ops": ["modify"]}]),
+            owner_priv,
+            key_id="ky-owner",
+        )
+        self.assertTrue(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=("docs/README.md",),
+                attempted_operations=("modify",),
+                expected_task_id="edr-task-6",
+                approval_record=mixed_case_osa,
+                pinned_owner_keys=pinned_keys,
+                now=NOW,
+            ).authorized
+        )
+
+        # Iterative glob matcher handles multi-wildcard segments (no ReDoS) and >128-segment paths safely (H2).
+        multi_star_osa = create_owner_approval_record(
+            dict(
+                osa_fields,
+                permitted=[{"paths": ["specs/edr/a*a*a*a*a*a*a*a*a*a*b"], "ops": ["modify"]}],
+            ),
+            owner_priv,
+            key_id="ky-owner",
+        )
+        self.assertEqual(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=("specs/edr/" + "a" * 60 + "c",),
+                attempted_operations=("modify",),
+                expected_task_id="edr-task-6",
+                approval_record=multi_star_osa,
+                pinned_owner_keys=pinned_keys,
+                now=NOW,
+            ).reason,
+            "OWNER_SIGNATURE_WRONG_SUBJECT",
+        )
+        deep_path = "specs/engineering-decision-retention/" + "d/" * 200 + "file.md"
+        self.assertEqual(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=(deep_path,),
+                attempted_operations=("modify",),
+                expected_task_id="edr-task-6",
+                approval_record=signed_osa,
+                pinned_owner_keys=pinned_keys,
+                now=NOW,
+            ).reason,
+            "INVALID_EXPECTED_SUBJECT",
+        )
+
+        # Paired attempted_changes supports multi-rule PRs without cross-rule privilege escalation (L6).
+        paired_ok = verify_owner_authorization(
+            channel_available=True,
+            approval_source="osa_signed_channel",
+            expected_repository="KyPython/ai-governance",
+            expected_issue=225,
+            expected_spec_sha=SAMPLE_SHA,
+            expected_stage="G2",
+            attempted_changes=(
+                ("specs/engineering-decision-retention/requirements.md", "add"),
+                ("tests/test_edr_identity_provenance.py", "modify"),
+            ),
+            expected_task_id="edr-task-6",
+            approval_record=multi_rule_osa,
+            pinned_owner_keys=pinned_keys,
+            now=NOW,
+        )
+        self.assertTrue(paired_ok.authorized)
+
         # Empty or missing attempted_paths / attempted_operations fails closed.
         for bad_paths, bad_ops in (
             ((), ("modify",)),
@@ -1049,6 +1210,10 @@ class TestEdrIdentityProvenance(unittest.TestCase):
         )
 
         non_canonical_bytes = json.dumps(pure_signed_osa["payload"], indent=2).encode("utf-8")
+        # Even when genuinely signed by owner_priv, non-canonical JSON bytes MUST fail post-signature check (OSA-1.2).
+        validly_signed_non_canon_sig = base64.urlsafe_b64encode(
+            ed25519_sign(owner_priv, OSA_APPROVAL_DOMAIN_PREFIX + non_canonical_bytes)
+        ).rstrip(b"=").decode("ascii")
         self.assertEqual(
             verify_owner_authorization(
                 channel_available=True,
@@ -1059,7 +1224,56 @@ class TestEdrIdentityProvenance(unittest.TestCase):
                 expected_stage="G2",
                 attempted_paths=valid_paths,
                 attempted_operations=("modify",),
-                approval_record=dict(pure_signed_osa, payload=non_canonical_bytes),
+                approval_record={
+                    "schema": "osa-owner-approval@v1",
+                    "key_id": "ky-owner",
+                    "payload": non_canonical_bytes,
+                    "signature": validly_signed_non_canon_sig,
+                },
+                pinned_owner_keys=pinned_keys,
+                now=pure_now,
+            ).reason,
+            "OWNER_SIGNATURE_INVALID",
+        )
+
+        # Non-ASCII UTF-8 canonical JSON bytes (OSA-1.2 ensure_ascii=False) verify and pass cleanly.
+        utf8_osa_fields = dict(pure_osa_fields, nonce="osa-café-nonce-0001")
+        utf8_signed = create_owner_approval_record(utf8_osa_fields, owner_priv, key_id="ky-owner")
+        utf8_canon_bytes = json.dumps(
+            utf8_signed["payload"],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        self.assertIn("café".encode(), utf8_canon_bytes)
+        self.assertTrue(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=("modify",),
+                approval_record=dict(utf8_signed, payload=utf8_canon_bytes),
+                pinned_owner_keys=pinned_keys,
+                now=pure_now,
+            ).authorized
+        )
+
+        # Malformed non-JSON bytes with invalid signature fail cleanly without crashing (OSA-1.2 verify-before-parse).
+        self.assertEqual(
+            verify_owner_authorization(
+                channel_available=True,
+                approval_source="osa_signed_channel",
+                expected_repository="KyPython/ai-governance",
+                expected_issue=225,
+                expected_spec_sha=SAMPLE_SHA,
+                expected_stage="G2",
+                attempted_paths=valid_paths,
+                attempted_operations=("modify",),
+                approval_record=dict(pure_signed_osa, payload=b"{not-valid-json"),
                 pinned_owner_keys=pinned_keys,
                 now=pure_now,
             ).reason,
@@ -1381,9 +1595,11 @@ class TestEdrIdentityProvenance(unittest.TestCase):
         self.assertFalse(bad_artifact.identity_binding_accepted)
         self.assertEqual(bad_artifact.reason, "ARTIFACT_DIGEST_MISMATCH")
 
-        # Protected/non-spec target (including dot-slug & completion-contract.json) rejected (H6, L-N1).
+        # Protected/non-spec target (including dot-slug, uppercase SPECS/, backslash, & completion-contract.json) rejected.
         for bad_target in (
             "roles.yml",
+            "SPECS/engineering-decision-retention/requirements.md",
+            r"specs\engineering-decision-retention\requirements.md",
             "specs/.git/hooks/pre-commit",
             "specs/engineering-decision-retention/completion-contract.json",
         ):

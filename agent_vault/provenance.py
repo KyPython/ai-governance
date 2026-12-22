@@ -301,9 +301,20 @@ def _const_time_str_eq(left: Any, right: Any) -> bool:
     return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
 
 
+_MAX_PATH_SEGMENTS = 128
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant not allowed: {token}")
+
+
 def _canonical_json_bytes(obj: Mapping[str, Any]) -> bytes:
     return json.dumps(
-        obj, sort_keys=True, separators=(",", ":"), allow_nan=False
+        obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
     ).encode("utf-8")
 
 
@@ -350,9 +361,36 @@ def _ed25519_verify_strict(public_key: bytes, message: bytes, signature: bytes) 
 
 
 def _is_safe_string_collection(values: Any) -> bool:
-    if isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Collection):
+    if isinstance(values, (str, bytes, bytearray, Mapping)) or not isinstance(values, Collection):
         return False
     return all(_is_utf8_str(item) for item in values)
+
+
+def _normalize_posix_relative_path(target_path: Any) -> str | None:
+    """Return strict case-preserving forward-slash POSIX relative path, or None if unsafe."""
+    if not _is_non_empty_str(target_path):
+        return None
+    if _has_control_or_invisible_chars(target_path):
+        return None
+    if target_path != target_path.strip():
+        return None
+    if "\\" in target_path or target_path.startswith(("/", "~")) or target_path.endswith("/"):
+        return None
+    segments = target_path.split("/")
+    if not segments or len(segments) > _MAX_PATH_SEGMENTS:
+        return None
+    if ":" in segments[0]:
+        return None
+    for seg in segments:
+        if seg in ("", ".", ".."):
+            return None
+        if seg != seg.strip():
+            return None
+        if any(unicodedata.category(ch) == "Zs" for ch in seg):
+            return None
+        if seg.endswith("."):
+            return None
+    return target_path
 
 
 def _normalize_relative_path(target_path: Any) -> str | None:
@@ -404,16 +442,16 @@ def _is_protected_or_unsafe_path(target_path: Any) -> bool:
 
 
 def _is_valid_spec_target_path(target_path: Any) -> bool:
-    """Verify target is a safe relative file strictly under specs/<slug>/ or .kiro/specs/<slug>/."""
-    normalized = _normalize_relative_path(target_path)
+    """Verify target is a safe case-sensitive POSIX file under specs/<slug>/ or .kiro/specs/<slug>/."""
+    normalized = _normalize_posix_relative_path(target_path)
     if normalized is None:
         return False
     segments = normalized.split("/")
-    basename = segments[-1]
+    basename_lower = segments[-1].lower()
     if (
-        basename in _PROTECTED_BASENAMES
-        or basename == "completion-contract.json"
-        or _AGENTS_VARIANT_RE.fullmatch(basename)
+        basename_lower in _PROTECTED_BASENAMES
+        or basename_lower == "completion-contract.json"
+        or _AGENTS_VARIANT_RE.fullmatch(basename_lower)
     ):
         return False
     for prefix in _SPEC_DIR_PREFIXES:
@@ -499,6 +537,8 @@ def _validate_osa_path_glob(pattern: Any) -> str | None:
     if any(unicodedata.category(ch) == "Zs" for ch in pattern):
         return "permitted path glob must not contain whitespace"
     segments = pattern.split("/")
+    if len(segments) > _MAX_PATH_SEGMENTS:
+        return "permitted path glob exceeds maximum path depth"
     if any(seg in ("", ".", "..") for seg in segments):
         return "permitted path glob must not contain empty, '.', or '..' segments"
     if "*" in segments[0] or "?" in segments[0]:
@@ -510,37 +550,56 @@ def _validate_osa_path_glob(pattern: Any) -> str | None:
 
 
 def _match_glob_segment(path_seg: str, glob_seg: str) -> bool:
-    regex_parts = [
-        "[^/]*" if ch == "*" else "[^/]" if ch == "?" else re.escape(ch)
-        for ch in glob_seg
-    ]
-    return re.fullmatch("".join(regex_parts), path_seg) is not None
+    """Iterative wildcard matcher for a single path segment (guaranteed non-exponential)."""
+    pi = 0
+    gi = 0
+    star_gi = -1
+    star_pi = 0
+    p_len = len(path_seg)
+    g_len = len(glob_seg)
+    while pi < p_len:
+        if gi < g_len and (glob_seg[gi] == "?" or glob_seg[gi] == path_seg[pi]):
+            pi += 1
+            gi += 1
+        elif gi < g_len and glob_seg[gi] == "*":
+            star_gi = gi
+            star_pi = pi
+            gi += 1
+        elif star_gi != -1:
+            gi = star_gi + 1
+            star_pi += 1
+            pi = star_pi
+        else:
+            return False
+    while gi < g_len and glob_seg[gi] == "*":
+        gi += 1
+    return gi == g_len
 
 
 def _match_path_glob(normalized_path: str, pattern: str) -> bool:
+    """Iterative bottom-up DP path-glob matcher (zero recursion, bounded depth)."""
     p_segs = normalized_path.split("/")
     g_segs = pattern.split("/")
-    memo: dict[tuple[int, int], bool] = {}
-
-    def _dp(pi: int, gi: int) -> bool:
-        key = (pi, gi)
-        if key in memo:
-            return memo[key]
-        if gi == len(g_segs):
-            res = pi == len(p_segs)
-        elif g_segs[gi] == "**":
-            if gi == len(g_segs) - 1:
-                res = pi < len(p_segs)
+    p_len = len(p_segs)
+    g_len = len(g_segs)
+    if p_len > _MAX_PATH_SEGMENTS or g_len > _MAX_PATH_SEGMENTS:
+        return False
+    dp = [[False] * (g_len + 1) for _ in range(p_len + 1)]
+    dp[p_len][g_len] = True
+    for gi in range(g_len - 1, -1, -1):
+        if g_segs[gi] == "**":
+            if gi == g_len - 1:
+                for pi in range(p_len - 1, -1, -1):
+                    dp[pi][gi] = True
             else:
-                res = _dp(pi, gi + 1) or (pi < len(p_segs) and _dp(pi + 1, gi))
-        elif pi == len(p_segs):
-            res = False
+                dp[p_len][gi] = dp[p_len][gi + 1]
+                for pi in range(p_len - 1, -1, -1):
+                    dp[pi][gi] = dp[pi][gi + 1] or dp[pi + 1][gi]
         else:
-            res = _match_glob_segment(p_segs[pi], g_segs[gi]) and _dp(pi + 1, gi + 1)
-        memo[key] = res
-        return res
-
-    return _dp(0, 0)
+            for pi in range(p_len - 1, -1, -1):
+                if _match_glob_segment(p_segs[pi], g_segs[gi]):
+                    dp[pi][gi] = dp[pi + 1][gi + 1]
+    return dp[0][0]
 
 
 def _validate_osa_permitted(permitted: Any) -> str | None:
@@ -1005,8 +1064,9 @@ def verify_owner_authorization(
     expected_issue: int,
     expected_spec_sha: str,
     expected_stage: str,
-    attempted_paths: Collection[str],
-    attempted_operations: Collection[str],
+    attempted_paths: Collection[str] | None = None,
+    attempted_operations: Collection[str] | None = None,
+    attempted_changes: Collection[tuple[str, str]] | None = None,
     expected_task_id: str | None = None,
     approval_record: Any = None,
     pinned_owner_keys: Mapping[str, bytes] | None = None,
@@ -1020,10 +1080,11 @@ def verify_owner_authorization(
     Rejects KyPython commits, GitHub comments, PR author/body/label metadata,
     model assertions, agent-held PATs, and AIV vault tokens. Holds with
     ``UNVERIFIABLE_APPROVER`` whenever the ``B1`` channel is unavailable.
-    Verifies the Ed25519 signature over canonical bytes BEFORE parsing/validating
-    the OSA-1.1 payload (OSA-1.2, OSA-4.4), then enforces repository, issue,
-    ``spec_sha``, stage, optional ``task_id``, and signed ``permitted`` path and
-    operation bounds (OSA-1.4, A14) with honest OSA-7.1 wording.
+    Validates pinned owner keys up front (``KEY_UNPINNED``, OSA-4.4 step 1),
+    verifies the Ed25519 signature over exact UTF-8 canonical bytes BEFORE
+    parsing/validating the OSA-1.1 payload (OSA-1.2, OSA-4.4), then enforces
+    repository, issue, ``spec_sha``, stage, optional ``task_id``, and signed
+    ``permitted`` path/operation bounds (OSA-1.4, A14) with honest OSA-7.1 wording.
     """
     normalized_source = (
         approval_source.strip().lower() if _is_utf8_str(approval_source) else None
@@ -1046,12 +1107,28 @@ def verify_owner_authorization(
             status="DENY",
             reason="UNTRUSTED_OWNER_AUTH_CHANNEL",
         )
+
+    # OSA-4.4 Step 1 & A10: validate the entire pinned key map from main BEFORE checking record.
     if not isinstance(pinned_owner_keys, Mapping) or not pinned_owner_keys:
         return OwnerAuthResult(
             authorized=False,
             status="DENY",
             reason="KEY_UNPINNED",
         )
+    validated_pinned_keys: dict[str, bytes] = {}
+    for pinned_id, pinned_pub in pinned_owner_keys.items():
+        if (
+            not _is_clean_field_str(pinned_id)
+            or not isinstance(pinned_pub, (bytes, bytearray))
+            or not _is_canonical_ed25519_point_bytes(bytes(pinned_pub))
+        ):
+            return OwnerAuthResult(
+                authorized=False,
+                status="DENY",
+                reason="KEY_UNPINNED",
+            )
+        validated_pinned_keys[pinned_id] = bytes(pinned_pub)
+
     if not (
         _is_safe_string_collection(revoked_record_ids)
         and _is_safe_string_collection(revoked_nonces)
@@ -1085,37 +1162,78 @@ def verify_owner_authorization(
             reason="INVALID_EXPECTED_SUBJECT",
         )
 
-    if (
-        not _is_safe_string_collection(attempted_paths)
-        or not attempted_paths
-        or not _is_safe_string_collection(attempted_operations)
-        or not attempted_operations
-    ):
-        return OwnerAuthResult(
-            authorized=False,
-            status="DENY",
-            reason="INVALID_EXPECTED_SUBJECT",
-        )
-    normalized_attempted_paths: list[str] = []
-    for raw_path in attempted_paths:
-        norm_path = _normalize_relative_path(raw_path)
-        if norm_path is None:
+    # Build exact case-sensitive POSIX (path, op) pairs to check against signed permitted rules.
+    attempted_pairs: list[tuple[str, str]] = []
+    if attempted_changes is not None:
+        if (
+            attempted_paths is not None
+            or attempted_operations is not None
+            or isinstance(attempted_changes, (str, bytes, bytearray, Mapping))
+            or not isinstance(attempted_changes, Collection)
+            or not attempted_changes
+        ):
             return OwnerAuthResult(
                 authorized=False,
                 status="DENY",
                 reason="INVALID_EXPECTED_SUBJECT",
             )
-        normalized_attempted_paths.append(norm_path)
-    normalized_attempted_ops: list[str] = []
-    for raw_op in attempted_operations:
-        if not _is_clean_field_str(raw_op) or not _OSA_OP_RE.fullmatch(raw_op):
+        for pair in attempted_changes:
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                return OwnerAuthResult(
+                    authorized=False,
+                    status="DENY",
+                    reason="INVALID_EXPECTED_SUBJECT",
+                )
+            raw_path, raw_op = pair
+            norm_path = _normalize_posix_relative_path(raw_path)
+            if (
+                norm_path is None
+                or not _is_clean_field_str(raw_op)
+                or not _OSA_OP_RE.fullmatch(raw_op)
+            ):
+                return OwnerAuthResult(
+                    authorized=False,
+                    status="DENY",
+                    reason="INVALID_EXPECTED_SUBJECT",
+                )
+            attempted_pairs.append((norm_path, raw_op))
+    else:
+        if (
+            not _is_safe_string_collection(attempted_paths)
+            or not attempted_paths
+            or not _is_safe_string_collection(attempted_operations)
+            or not attempted_operations
+        ):
             return OwnerAuthResult(
                 authorized=False,
                 status="DENY",
                 reason="INVALID_EXPECTED_SUBJECT",
             )
-        normalized_attempted_ops.append(raw_op)
+        assert attempted_paths is not None and attempted_operations is not None
+        norm_paths: list[str] = []
+        for raw_path in attempted_paths:
+            norm_path = _normalize_posix_relative_path(raw_path)
+            if norm_path is None:
+                return OwnerAuthResult(
+                    authorized=False,
+                    status="DENY",
+                    reason="INVALID_EXPECTED_SUBJECT",
+                )
+            norm_paths.append(norm_path)
+        norm_ops: list[str] = []
+        for raw_op in attempted_operations:
+            if not _is_clean_field_str(raw_op) or not _OSA_OP_RE.fullmatch(raw_op):
+                return OwnerAuthResult(
+                    authorized=False,
+                    status="DENY",
+                    reason="INVALID_EXPECTED_SUBJECT",
+                )
+            norm_ops.append(raw_op)
+        for norm_path in norm_paths:
+            for norm_op in norm_ops:
+                attempted_pairs.append((norm_path, norm_op))
 
+    # OSA-4.4 Step 2: signature present.
     if not isinstance(approval_record, Mapping):
         return OwnerAuthResult(
             authorized=False,
@@ -1141,20 +1259,15 @@ def verify_owner_authorization(
             reason="OWNER_SIGNATURE_INVALID",
         )
 
+    # OSA-4.4 Step 3 (A2, A9): trust root is validly pinned; unknown/forged record key_id is INVALID.
     key_id = approval_record.get("key_id")
-    if not _is_clean_field_str(key_id) or key_id not in pinned_owner_keys:
+    if not _is_clean_field_str(key_id) or key_id not in validated_pinned_keys:
         return OwnerAuthResult(
             authorized=False,
             status="DENY",
-            reason="KEY_UNPINNED",
+            reason="OWNER_SIGNATURE_INVALID",
         )
-    owner_pub = pinned_owner_keys[key_id]
-    if not isinstance(owner_pub, (bytes, bytearray)) or len(owner_pub) != 32:
-        return OwnerAuthResult(
-            authorized=False,
-            status="DENY",
-            reason="KEY_UNPINNED",
-        )
+    owner_pub = validated_pinned_keys[key_id]
 
     try:
         signature = _b64url_decode_ed25519_sig(approval_record.get("signature"))
@@ -1165,7 +1278,7 @@ def verify_owner_authorization(
             reason="OWNER_SIGNATURE_INVALID",
         )
 
-    # OSA-1.2 & OSA-4.4: verify cryptographic signature over exact bytes BEFORE parsing/validating payload.
+    # OSA-1.2 & OSA-4.4: verify cryptographic signature over exact UTF-8 bytes BEFORE parsing payload.
     raw_payload = approval_record.get("payload")
     raw_was_serialized = False
     if isinstance(raw_payload, (bytes, bytearray)):
@@ -1177,7 +1290,7 @@ def verify_owner_authorization(
     elif isinstance(raw_payload, Mapping):
         try:
             raw_payload_bytes = _canonical_json_bytes(raw_payload)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return OwnerAuthResult(
                 authorized=False,
                 status="DENY",
@@ -1191,7 +1304,7 @@ def verify_owner_authorization(
         )
 
     signing_input = OSA_APPROVAL_DOMAIN_PREFIX + raw_payload_bytes
-    if not _ed25519_verify_strict(bytes(owner_pub), signing_input, signature):
+    if not _ed25519_verify_strict(owner_pub, signing_input, signature):
         return OwnerAuthResult(
             authorized=False,
             status="DENY",
@@ -1200,14 +1313,17 @@ def verify_owner_authorization(
 
     if raw_was_serialized:
         try:
-            payload: Any = json.loads(raw_payload_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return OwnerAuthResult(
-                authorized=False,
-                status="DENY",
-                reason="OWNER_SIGNATURE_INVALID",
+            payload: Any = json.loads(
+                raw_payload_bytes.decode("utf-8"),
+                parse_constant=_reject_json_constant,
             )
-        if not isinstance(payload, Mapping) or _canonical_json_bytes(payload) != raw_payload_bytes:
+            if not isinstance(payload, Mapping) or _canonical_json_bytes(payload) != raw_payload_bytes:
+                return OwnerAuthResult(
+                    authorized=False,
+                    status="DENY",
+                    reason="OWNER_SIGNATURE_INVALID",
+                )
+        except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
             return OwnerAuthResult(
                 authorized=False,
                 status="DENY",
@@ -1245,21 +1361,20 @@ def verify_owner_authorization(
             reason="OWNER_SIGNATURE_WRONG_SUBJECT",
         )
 
-    # OSA-1.4 & OSA-4.4: every attempted (path, operation) pair must be covered by a SINGLE signed permitted rule.
+    # OSA-1.4 & OSA-4.4: every attempted (path, operation) pair must be covered by a SINGLE signed rule.
     permitted_rules = payload["permitted"]
-    for norm_path in normalized_attempted_paths:
-        for op in normalized_attempted_ops:
-            covered = any(
-                op in rule["ops"]
-                and any(_match_path_glob(norm_path, pattern) for pattern in rule["paths"])
-                for rule in permitted_rules
+    for norm_path, op in attempted_pairs:
+        covered = any(
+            op in rule["ops"]
+            and any(_match_path_glob(norm_path, pattern) for pattern in rule["paths"])
+            for rule in permitted_rules
+        )
+        if not covered:
+            return OwnerAuthResult(
+                authorized=False,
+                status="DENY",
+                reason="OWNER_SIGNATURE_WRONG_SUBJECT",
             )
-            if not covered:
-                return OwnerAuthResult(
-                    authorized=False,
-                    status="DENY",
-                    reason="OWNER_SIGNATURE_WRONG_SUBJECT",
-                )
 
     issued_ts = _parse_osa_timestamp(payload["issued_at"])
     expires_ts = _parse_osa_timestamp(payload["expires_at"])
