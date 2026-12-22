@@ -42,6 +42,12 @@ function stripYamlComments(raw, lineNo) {
   let inSingle = false;
   let inDouble = false;
   let end = raw.length;
+  // Track whether a quoted scalar (or flow collection) may start at the current
+  // position so apostrophes/quotes inside plain scalars stay literal.
+  let canStartToken = true;
+  let atSequencePrefix = true;
+  let seenMappingSep = false;
+  const flowStack = [];
 
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i];
@@ -51,6 +57,7 @@ function stripYamlComments(raw, lineNo) {
           i += 1;
         } else {
           inSingle = false;
+          canStartToken = false;
         }
       }
       continue;
@@ -63,6 +70,7 @@ function stripYamlComments(raw, lineNo) {
         i += 1;
       } else if (ch === '"') {
         inDouble = false;
+        canStartToken = false;
       }
       continue;
     }
@@ -74,18 +82,78 @@ function stripYamlComments(raw, lineNo) {
       end = i;
       break;
     }
-    if (ch === "'") {
-      inSingle = true;
-    } else if (ch === '"') {
-      inDouble = true;
+    if (ch === " ") {
+      continue;
     }
+
+    if (canStartToken && ch === "'") {
+      inSingle = true;
+      canStartToken = false;
+      atSequencePrefix = false;
+      continue;
+    }
+    if (canStartToken && ch === '"') {
+      inDouble = true;
+      canStartToken = false;
+      atSequencePrefix = false;
+      continue;
+    }
+
+    if (flowStack.length > 0) {
+      const top = flowStack[flowStack.length - 1];
+      if (canStartToken && (ch === "[" || ch === "{")) {
+        flowStack.push({ kind: ch, expectingKey: ch === "{" });
+        canStartToken = true;
+        continue;
+      }
+      if (ch === "]" || ch === "}") {
+        flowStack.pop();
+        canStartToken = false;
+        continue;
+      }
+      if (ch === ",") {
+        if (top.kind === "{") {
+          top.expectingKey = true;
+        }
+        canStartToken = true;
+        continue;
+      }
+      if (ch === ":" && top.kind === "{" && top.expectingKey) {
+        top.expectingKey = false;
+        canStartToken = true;
+        continue;
+      }
+      canStartToken = false;
+      continue;
+    }
+
+    if (atSequencePrefix && ch === "-" && (i + 1 === raw.length || raw[i + 1] === " ")) {
+      atSequencePrefix = false;
+      canStartToken = true;
+      continue;
+    }
+
+    atSequencePrefix = false;
+
+    if (canStartToken && (ch === "[" || ch === "{")) {
+      flowStack.push({ kind: ch, expectingKey: ch === "{" });
+      canStartToken = true;
+      continue;
+    }
+    if (!seenMappingSep && ch === ":" && (i + 1 === raw.length || raw[i + 1] === " ")) {
+      seenMappingSep = true;
+      canStartToken = true;
+      continue;
+    }
+
+    canStartToken = false;
   }
 
   if (inSingle || inDouble) {
     throw new SyntaxError(`YAML line ${lineNo}: unterminated quoted string`);
   }
 
-  return raw.slice(0, end).replace(/\s+$/, "");
+  return raw.slice(0, end).trimEnd();
 }
 
 /**
@@ -379,6 +447,11 @@ function convertUnquotedScalar(v, lineNo) {
   if (/^[|>][+-0-9]*$/.test(v)) {
     throw new SyntaxError(`YAML line ${lineNo}: unsupported YAML block scalar`);
   }
+  if (/:(?:\s|$)/.test(v)) {
+    throw new SyntaxError(
+      `YAML line ${lineNo}: plain scalar cannot contain ': ' or end with ':' (quote the value)`,
+    );
+  }
   if (v === "true") return true;
   if (v === "false") return false;
   if (v === "null" || v === "~") return null;
@@ -597,6 +670,7 @@ export function parseYaml(text) {
 
 export const DEFAULT_VIEWPORT = Object.freeze({ width: 1280, height: 720 });
 export const DEFAULT_WAIT_ON_TIMEOUT_MS = 60000;
+export const DEFAULT_DIFF_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 
 const COMMAND_KEYS = ["build", "preview"];
 const UI_ONLY_KEYS = [
@@ -925,7 +999,8 @@ export function validateA11yConfig(rawYaml) {
 }
 
 const NON_SERVING_DIR_RE =
-  /(^|\/)(?:specs|\.kiro\/specs|docs?|tests?|__tests__|\.github)\//i;
+  /(^|\/)(?:specs|\.kiro\/specs|tests?|__tests__|\.github)\//i;
+const DOC_DIR_RE = /(^|\/)docs?\//i;
 const WEB_SERVING_EXT_RE =
   /\.(?:html?|xhtml|jsx|tsx|vue|svelte|astro|css|scss|sass|less|ejs|hbs|handlebars|pug|njk|liquid|erb)$/i;
 const WEB_FRAMEWORK_FILE_RE =
@@ -951,10 +1026,12 @@ export function detectWebServingDrift(addedFiles) {
     const p = raw.replace(/\\/g, "/").replace(/^\.\//, "");
     if (seen.has(p)) continue;
     if (NON_SERVING_DIR_RE.test(p)) continue;
+    const inServingRoot = WEB_SERVING_DIR_RE.test(p);
+    if (!inServingRoot && DOC_DIR_RE.test(p)) continue;
     if (
       WEB_SERVING_EXT_RE.test(p) ||
       WEB_FRAMEWORK_FILE_RE.test(p) ||
-      (WEB_SERVING_DIR_RE.test(p) && !NON_CODE_DOC_EXT_RE.test(p))
+      (inServingRoot && !NON_CODE_DOC_EXT_RE.test(p))
     ) {
       seen.add(p);
       hits.push(p);
@@ -1133,14 +1210,38 @@ function validateHeadRef(headRef) {
  * Execute git with explicit argument array (no shell interpolation).
  * @param {string} repoDir
  * @param {string[]} args
+ * @param {{ maxBuffer?: number }} [options]
  * @returns {string}
  */
-function runGit(repoDir, args) {
-  return execFileSync("git", args, {
+function runGit(repoDir, args, options = {}) {
+  const execOpts = {
     cwd: repoDir,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
-  });
+  };
+  if (options.maxBuffer !== undefined) {
+    execOpts.maxBuffer = options.maxBuffer;
+  }
+  return execFileSync("git", args, execOpts);
+}
+
+/**
+ * Resolve an exact full git ref (e.g. `refs/remotes/origin/<branch>`) without
+ * `rev-parse` fallback namespaces, and verify the target object is a commit.
+ * @param {string} repoDir
+ * @param {string} exactRef
+ * @returns {string}
+ */
+function resolveExactGitCommitRef(repoDir, exactRef) {
+  const out = runGit(repoDir, ["show-ref", "--verify", "--hash", exactRef]).trim();
+  if (!/^[0-9a-f]{40,64}$/i.test(out)) {
+    throw new Error(`Unable to resolve exact ref '${exactRef}'`);
+  }
+  const objType = runGit(repoDir, ["cat-file", "-t", out]).trim();
+  if (objType !== "commit") {
+    throw new Error(`Trusted ref '${exactRef}' does not point to a commit (type=${objType})`);
+  }
+  return out;
 }
 
 /**
@@ -1165,7 +1266,7 @@ function resolveGitCommit(repoDir, ref) {
  * @returns {{ exists: boolean, content: string | null, blobSha: string | null }}
  */
 function readGitRegularFile(repoDir, commitSha, relPath) {
-  const treeOut = runGit(repoDir, ["ls-tree", "-z", commitSha, "--", relPath]);
+  const treeOut = runGit(repoDir, ["ls-tree", "--full-tree", "-z", commitSha, "--", relPath]);
   if (!treeOut) {
     return { exists: false, content: null, blobSha: null };
   }
@@ -1189,24 +1290,68 @@ function readGitRegularFile(repoDir, commitSha, relPath) {
 
 /**
  * List changed and newly added files between merge-base and head commit with `--no-renames`.
+ * Uses an explicit large `maxBuffer` and fails closed with a clear diagnostic rather than
+ * routing on a partial path list.
  * @param {string} repoDir
  * @param {string} mergeBaseCommit
  * @param {string} headCommit
+ * @param {number} [maxBuffer=DEFAULT_DIFF_MAX_BUFFER_BYTES]
  * @returns {{ changedFiles: string[], addedFiles: string[] }}
  */
-function listGitDiffFiles(repoDir, mergeBaseCommit, headCommit) {
-  const out = runGit(repoDir, [
-    "diff",
-    "--name-status",
-    "--no-renames",
-    "-z",
-    mergeBaseCommit,
-    headCommit,
-  ]);
-  const tokens = out.split("\0");
+function listGitDiffFiles(
+  repoDir,
+  mergeBaseCommit,
+  headCommit,
+  maxBuffer = DEFAULT_DIFF_MAX_BUFFER_BYTES,
+) {
+  if (!Number.isInteger(maxBuffer) || maxBuffer <= 0) {
+    throw new RangeError(`maxDiffBufferBytes must be a positive integer (got ${maxBuffer})`);
+  }
+  let out;
+  try {
+    out = runGit(
+      repoDir,
+      [
+        "-c",
+        "diff.relative=false",
+        "diff",
+        "--name-status",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "-z",
+        mergeBaseCommit,
+        headCommit,
+      ],
+      { maxBuffer },
+    );
+  } catch (err) {
+    if (err?.code === "ENOBUFS") {
+      throw new Error(
+        `git diff --name-status output exceeded ${maxBuffer} bytes (maxBuffer); refusing to route on a partial changed-file list`,
+        { cause: err },
+      );
+    }
+    throw err;
+  }
+
+  if (out.length === 0) {
+    return { changedFiles: [], addedFiles: [] };
+  }
+  if (!out.endsWith("\0")) {
+    throw new Error(
+      "Truncated git diff --name-status output; refusing to route on a partial changed-file list",
+    );
+  }
+
+  const tokens = out.slice(0, -1).split("\0");
+  if (tokens.length % 2 !== 0) {
+    throw new Error(
+      "Malformed git diff --name-status output; refusing to route on a partial changed-file list",
+    );
+  }
   const changedFiles = [];
   const addedFiles = [];
-  for (let i = 0; i + 1 < tokens.length; i += 2) {
+  for (let i = 0; i < tokens.length; i += 2) {
     const status = tokens[i];
     const filePath = tokens[i + 1];
     if (!status || !filePath) continue;
@@ -1216,6 +1361,31 @@ function listGitDiffFiles(repoDir, mergeBaseCommit, headCommit) {
     }
   }
   return { changedFiles, addedFiles };
+}
+
+/**
+ * Read active `.a11y-exempt.yml` from an already-resolved trusted base commit snapshot.
+ * @param {string} repoDir
+ * @param {string} trustedRef
+ * @param {string} displayRef
+ * @param {string} commitSha
+ * @returns {{
+ *   exists: boolean,
+ *   ref: string,
+ *   displayRef: string,
+ *   commitSha: string,
+ *   content: string | null
+ * }}
+ */
+function readBaseExemptionsAtCommit(repoDir, trustedRef, displayRef, commitSha) {
+  const file = readGitRegularFile(repoDir, commitSha, ".a11y-exempt.yml");
+  return {
+    exists: file.exists,
+    ref: trustedRef,
+    displayRef,
+    commitSha,
+    content: file.content,
+  };
 }
 
 /**
@@ -1234,15 +1404,8 @@ function listGitDiffFiles(repoDir, mergeBaseCommit, headCommit) {
 export function readBaseExemptions({ repoDir = process.cwd(), baseRef = "main" } = {}) {
   const trustedRef = resolveTrustedBaseRef(baseRef);
   const displayRef = trustedRef.replace(/^refs\/remotes\//, "");
-  const commitSha = resolveGitCommit(repoDir, trustedRef);
-  const file = readGitRegularFile(repoDir, commitSha, ".a11y-exempt.yml");
-  return {
-    exists: file.exists,
-    ref: trustedRef,
-    displayRef,
-    commitSha,
-    content: file.content,
-  };
+  const commitSha = resolveExactGitCommitRef(repoDir, trustedRef);
+  return readBaseExemptionsAtCommit(repoDir, trustedRef, displayRef, commitSha);
 }
 
 /**
@@ -1257,22 +1420,28 @@ export function classifyRepository({
   repoDir = process.cwd(),
   baseRef = "main",
   headRef = "HEAD",
+  maxDiffBufferBytes = DEFAULT_DIFF_MAX_BUFFER_BYTES,
 } = {}) {
   const trustedRef = resolveTrustedBaseRef(baseRef);
   const displayRef = trustedRef.replace(/^refs\/remotes\//, "");
   const validHeadRef = validateHeadRef(headRef);
 
-  const baseCommit = resolveGitCommit(repoDir, trustedRef);
+  const baseCommit = resolveExactGitCommitRef(repoDir, trustedRef);
   const headCommit = resolveGitCommit(repoDir, validHeadRef);
   const mergeBaseCommit = runGit(repoDir, ["merge-base", baseCommit, headCommit]).trim();
   if (!/^[0-9a-f]{40,64}$/i.test(mergeBaseCommit)) {
     throw new Error(`Unable to determine merge-base between ${displayRef} and ${validHeadRef}`);
   }
 
-  const { changedFiles, addedFiles } = listGitDiffFiles(repoDir, mergeBaseCommit, headCommit);
+  const { changedFiles, addedFiles } = listGitDiffFiles(
+    repoDir,
+    mergeBaseCommit,
+    headCommit,
+    maxDiffBufferBytes,
+  );
   const baseA11y = readGitRegularFile(repoDir, baseCommit, ".a11y.yml");
   const headA11y = readGitRegularFile(repoDir, headCommit, ".a11y.yml");
-  const baseExemptions = readBaseExemptions({ repoDir, baseRef });
+  const baseExemptions = readBaseExemptionsAtCommit(repoDir, trustedRef, displayRef, baseCommit);
 
   const classification = classifyConfigChange({
     baseConfigRaw: baseA11y.content,
