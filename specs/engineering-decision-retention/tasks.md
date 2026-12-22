@@ -11,18 +11,18 @@ Spec ID: EDR · Issue: #225 · Status: AI-DRAFT (ALL TASKS `HOLD / UNAUTHORIZED`
 
 ## Authorization Status (Read First)
 Every task below is **UNAUTHORIZED (`HOLD`)** until all gates clear:
-1. Ky resolves open owner decisions D1–D3 below, reviews this spec packet, and submits/merges a spec-only PR under `specs/engineering-decision-retention/` (passing `ai-governance / verdict` at exact HEAD).
+1. Ky reviews this spec packet and submits/merges a spec-only PR under `specs/engineering-decision-retention/` (passing `ai-governance / verdict` at exact HEAD). D2 (Option A1) and D3 (unprotected helper first) are resolved; D1 (SY calibration thresholds) stays `UNKNOWN` until Ky adopts numbers.
 2. A merged spec is **not** implementation authority. Each task requires a separate Ky-issued task grant naming repository, base SHA, exact files, principal (coder), and distinct principal/context (reviewer).
 3. Every task targeting `KyLamportLogic/LamportLogic` additionally requires an owner-authorized scope in `config/ai-monetization-gate.json` and `pnpm ai:mutation:check --scope <scope> --target <each-file>` returning `ALLOW` before any file mutation.
-4. Tasks touching protected files (`completion-gate/`, `.github/workflows/`, `roles.yml`, `delegations.yml`, MEPC schemas under Option A2) require a separate, exact owner protected-file request (`AGENTS.governance.md` Rule 7).
+4. Tasks touching protected files (`completion-gate/`, `.github/workflows/`, `roles.yml`, `delegations.yml`) require a separate, exact owner protected-file request (`AGENTS.governance.md` Rule 7). MEPC `1.0.0` schemas remain untouched per D2 = Option A1.
 5. `KyLamportLogic/LamportLogic#431` stays a separate `SPEC-ONLY / HOLD` track pending `OSA` T1 (`#238` device spike).
 
 Shared rules: one coder per PR; distinct reviewer in a distinct execution context (`ESE-16`); `Spec: specs/engineering-decision-retention` on its own line in PR body and commits; `Relates to #225`; zero paid inference, zero `learner-workspace/` edits, zero private/client data.
 
-## Open Owner Decisions (Must Resolve or Keep `UNKNOWN` Before Respective Task)
-- **D1 (`EDR-13.2`):** Blind human calibration sample size, repeat count `N`, and inter-rater agreement threshold for `SY-03` / `SY-05` (`UNKNOWN` until Ky adopts).
-- **D2 (`EDR-11.1`):** Confirm Option A1 (`1.0.0` MEPC + sidecar `evidence_ref` files, default) vs Option A2 (versioned `1.1.0` MEPC schema bump).
-- **D3 (`EDR-ID-05.1`):** Confirm whether `DECLARED`/`OBSERVED`/`VERIFIED` provenance-tier tagging lands as an unprotected helper first (Task 6 below) and integrates into `completion-gate/` only after `AIV` T7 settles + separate protected-file request.
+## Owner Decisions (2026-12-21)
+- **D1 (`EDR-13.2` — STILL `UNKNOWN`):** Blind human calibration sample size, repeat count `N`, and inter-rater agreement threshold for `SY-03` / `SY-05`. Kept explicitly `UNKNOWN` until Ky adopts numeric values; project remains in `draft` mode until frozen.
+- **D2 (`EDR-11.1` — RESOLVED by Ky, 2026-12-21):** **Option A1** — keep LamportLogic MEPC `1.0.0` schemas unchanged; link decision-ownership and skill-retention sidecars via `evidence_ref` / `outcome_state_ref` (zero MEPC schema changes needed).
+- **D3 (`EDR-ID-05.1` — RESOLVED by Ky, 2026-12-21):** Implement `DECLARED`/`OBSERVED`/`VERIFIED` provenance-tier verification in unprotected `agent_vault/provenance.py` first (Task 6); wire into protected `completion-gate/` only in gated Task 8 after `AIV` T7 settles + separate owner protected-file request.
 
 Dependency order: T0 (owner decisions + spec merge) -> T1 -> {T2, T3, T4, T5} -> T6 -> T7 -> T8 (gated, optional).
 
@@ -70,10 +70,10 @@ Dependency order: T0 (owner decisions + spec merge) -> T1 -> {T2, T3, T4, T5} ->
   - Dependencies: T0 (spec merged + scoped task grant).
   - Acceptance: Verifies green spec CI without human merge remains `HOLD`, missing `.github/workflows/spec-handoff.yml` produces a blocked-handoff record without dispatch/spend, and cross-references `HANDOFF`/`ESE`/`CONT R1`/`SAD` without duplicating workflows.
 
-- [ ] 8. (GATED — Separate Owner Protected-File Request Only) Wire `EDR-ID-05` provenance tiers into `completion-gate/` and optional MEPC `1.1.0` schema update (EDR-ID-05.1, EDR-11.1)
+- [ ] 8. (GATED — Separate Owner Protected-File Request Only) Wire `EDR-ID-05` provenance tiers into `completion-gate/` (EDR-ID-05.1)
   - Role assignment (`ESE-15`/`ESE-16`): TBD by Ky in separate protected-file request; distinct reviewer required.
-  - Target repo & files: Protected paths (`KyPython/ai-governance/completion-gate/` and/or `KyLamportLogic/LamportLogic/config/model-evaluation-*.schema.json`).
-  - Dependencies: Tasks 1–7 green + `AIV` T7 settled + explicit owner protected-file request (`AGENTS.governance.md` Rule 7) + `SYSTEMS_THINKING_CONTRACT` if structural LamportLogic paths change. **UNAUTHORIZED until separately requested.**
+  - Target repo & files: Protected path `KyPython/ai-governance/completion-gate/` (MEPC `1.0.0` schemas stay unchanged per D2 = Option A1).
+  - Dependencies: Tasks 1–7 green + `AIV` T7 settled + explicit owner protected-file request (`AGENTS.governance.md` Rule 7). **UNAUTHORIZED until separately requested.**
 
 ---
 
@@ -82,7 +82,7 @@ Dependency order: T0 (owner decisions + spec merge) -> T1 -> {T2, T3, T4, T5} ->
 |---|---|
 | `EDR-01.1`, `EDR-01.2`, `EDR-02.1`, `EDR-03.1`, `EDR-03.2` | Task 2 |
 | `EDR-04.1`, `EDR-05.1`, `EDR-05.2`, `EDR-20.1` | Task 3 |
-| `EDR-06.1`, `EDR-07.1`, `EDR-11.1`, `EDR-12.1` | Task 1 (and Task 8 if Option A2) |
+| `EDR-06.1`, `EDR-07.1`, `EDR-11.1`, `EDR-12.1` | Task 1 |
 | `EDR-08.1`, `EDR-09.1`, `EDR-10.1` | Task 7 |
 | `EDR-13.1`, `EDR-13.2`, `EDR-14.1`, `EDR-15.1`, `EDR-16.1`, `EDR-17.1`, `EDR-17.2` | Task 4 |
 | `EDR-18.1`, `EDR-19.1`, `EDR-19.2`, `EDR-21.1`, `EDR-21.2` | Task 5 |
@@ -90,4 +90,4 @@ Dependency order: T0 (owner decisions + spec merge) -> T1 -> {T2, T3, T4, T5} ->
 | `EDR-ID-01.1`–`EDR-ID-07.1` | Task 6 (and Task 8 for `EDR-ID-05.1` protected wiring) |
 
 ## Stop & Rollback Conditions
-Stop immediately on missing task grant, `pnpm ai:mutation:check` `DENY`, missing protected-file request, unreadable base SHA, failed required CI, or unresolved owner decision (`D1`–`D3`). Preserve evidence and remain `HOLD`. Rollback is Ky's revert of any merged PR.
+Stop immediately on missing task grant, `pnpm ai:mutation:check` `DENY`, missing protected-file request, unreadable base SHA, failed required CI, or unresolved owner decision (`D1`). Preserve evidence and remain `HOLD`. Rollback is Ky's revert of any merged PR.
