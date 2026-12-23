@@ -1,5 +1,6 @@
 <!-- KIRO-AUTHORED SPEC (spec-author subagent) — HUMAN ADOPTION/MERGE PENDING. Not an owner approval. Drafted 2026-11-28; model ID not exposed. Issue: #238. Source: KyPython/ai-governance@90bcd70. -->
 <!-- Completion: no completion contract; not gate-verified. -->
+<!-- Amendment R1 (FIDO2 hardware security key signer, OSA-10 / A19 / T1-FIDO2): AI-DRAFT prepared out-of-Git by Antigravity on 2026-12-21 for Ky review and personal owner-override PR; preserves OSA-1 through OSA-9 unchanged. Not an owner approval. -->
 
 # Requirements: Owner-signed stage approval (B1 channel)
 
@@ -217,6 +218,24 @@ Source: ESE-13.4; `AGENTS.governance.md` rule 7; the 00-human-agency and infra-g
 
 ---
 
+---
+
+### Requirement 10: FIDO2 Hardware Security Key Support (OSA-10) — Amendment R1
+
+**User Story:** As Ky, I want to sign stage approvals using a FIDO2 hardware security key requiring my PIN and physical finger touch, verified by the exact same `ssh-keygen -Y verify` verifier and `allowed_signers` file, so that my signing root stays hardware-isolated and modular across devices forever.
+
+Source: OpenSSH FIDO2/U2F security keys (`sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`); OSA-2, OSA-4, OSA-6, OSA-7, OSA-9.
+
+#### Acceptance Criteria
+1. OSA-10.1 The verifier SHALL accept FIDO2 OpenSSH security-key types (`sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com`) in the owner-only `allowed_signers` file on `main`, restricted to namespace `ai-governance-stage-approval@v1` and verified by `ssh-keygen -Y verify` identically to standard OpenSSH keys (OSA-2, OSA-4).
+2. OSA-10.2 WHEN a FIDO2 hardware security key is enrolled for stage approval THEN the key SHALL be generated with user verification required (`-O verify-required`, requiring both PIN and physical touch on every signature), and the private key material SHALL remain non-exportable inside the hardware chip (OSA-6.1); key handle stubs (`~/.ssh/id_ed25519_sk`) SHALL never enter any repository, CI secret, or agent-accessible workspace.
+3. OSA-10.3 The verification pipeline SHALL preserve $0 recurring, service, and infrastructure cost (OSA-9.2); any owner-purchased physical hardware key (such as a Yubico Security Key C NFC) is optional personal hardware, never a hosted signing service or subscription, and the $0 iPhone OpenSSH path SHALL remain equally supported under the same `allowed_signers` verifier.
+4. OSA-10.4 WHEN a FIDO2 hardware key is used on a workstation that also runs AI agents THEN the owner SHALL inspect the canonical JSON record bytes or digest before touching the key, and verification output SHALL preserve OSA-7.1 wording ("signature verified against the key pinned on main") without claiming host-side display integrity prior to physical touch.
+5. OSA-10.5 WHEN `T1-FIDO2` executes on macOS THEN the spike SHALL confirm Homebrew `openssh` and `libfido2` (noting Apple's built-in `/usr/bin/ssh-keygen` disables FIDO2 `sk-*` keys), confirm `verify-required` PIN plus physical touch on `ssh-keygen -Y sign -n ai-governance-spike@v1`, and confirm `ssh-keygen -Y verify` succeeds on both macOS and `ubuntu-latest` CI runners (recording exact OpenSSH versions and public key only); B1 (`UNVERIFIABLE_APPROVER`) SHALL remain open until OSA-8 demonstration completes.
+
+**Evidence/test method:** P1 (FIDO2 variant), A12, A13, A19, C2; `T1-FIDO2` report on #238. Deferred to implementation.
+**Dependencies:** OSA-2, OSA-4, OSA-6, OSA-7, OSA-9, T1-FIDO2.
+
 ## Traceability
 
 | Requirement | Scenarios in `scenarios.md` | Tasks in `tasks.md` |
@@ -230,3 +249,4 @@ Source: ESE-13.4; `AGENTS.governance.md` rule 7; the 00-human-agency and infra-g
 | OSA-7 | A11, A15 | T4, T6 |
 | OSA-8 | all | T5, T6 |
 | OSA-9 | none | T1, T3, T4 |
+| OSA-10 | P1 (FIDO2 variant), A12, A13, A19, C2 | T1-FIDO2, T2, T3, T4, T5, T6 |

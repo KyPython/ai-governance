@@ -1,5 +1,6 @@
 <!-- KIRO-AUTHORED SPEC (spec-author subagent) — HUMAN ADOPTION/MERGE PENDING. Not an owner approval. Drafted 2026-11-28; model ID not exposed. Issue: #238. Source: KyPython/ai-governance@90bcd70. -->
 <!-- Completion: no completion contract; not gate-verified. -->
+<!-- Amendment R1 (FIDO2 hardware security key signer, OSA-10 / A19 / T1-FIDO2): AI-DRAFT prepared out-of-Git by Antigravity on 2026-12-21 for Ky review and personal owner-override PR; preserves OSA-1 through OSA-9 unchanged. Not an owner approval. -->
 
 # Tasks: Owner-signed stage approval
 
@@ -12,7 +13,7 @@ T3 and T4 touch protected paths and each needs Ky's separate, exact protected-fi
 
 Shared rules: one coder per task; a reviewer who is a different authenticated principal in a different execution context (ESE-16). Coder and reviewer are capability classes, and Ky names principals in each grant. No model is run, no spend, no credential changed. No private key enters any repository, CI secret, agent environment or agent session (OSA-6). Implementing tasks ship tests with behavior; the first commit is tests only and its CI run is the recorded genuine RED, reviewed by Ky (ESE-8.1). No test is skipped or loosened to reach green (AGENTS rule 4). PRs carry `Spec: specs/owner-signed-stage-approval` on its own line and `Relates to #238`.
 
-Dependency order: T1 → T2 → T3 → T4 → T5 → T6.
+Dependency order: (T1 or T1-FIDO2) → T2 → T3 → T4 → T5 → T6.
 
 ---
 
@@ -20,6 +21,11 @@ Dependency order: T1 → T2 → T3 → T4 → T5 → T6.
   Ky tries on his own device: (a) create a key in an iPhone SSH app, noting whether it is Secure-Enclave-backed and whether use needs biometrics; (b) sign a test file in namespace `ai-governance-spike@v1` (never the stage-approval namespace); (c) check on any computer that `ssh-keygen -Y verify` accepts it. Report only: app name and version, algorithm, public key, whether (c) passed, and whether Ed25519 is possible. Never send the private key, and never use a spike signature as an approval.
   Executor: Ky. Depends on: spec merge. Agents do nothing here.
   Evidence: Ky's report on #238. Outcomes: A works; B only; `NO_CHANNEL` (stop; spec revision, OSA-9.4). Answers D1.
+
+- [ ] **T1-FIDO2. Hardware security key spike (Ky only, parallel equivalent to T1, before T2)** (OSA-10.1, OSA-10.2, OSA-10.3, OSA-10.4, OSA-10.5)
+  Once the Yubico Security Key C NFC arrives, Ky runs on macOS: (a) install Homebrew `openssh` and `libfido2` (`brew install openssh libfido2`) and record `/opt/homebrew/opt/openssh/bin/ssh-keygen` version; (b) set a FIDO2 PIN if unset and create a throwaway spike key (`ssh-keygen -t ed25519-sk -O resident -O verify-required -C "ky-yubikey-spike" -f ~/.ssh/osa_yubikey_spike`); (c) sign a throwaway file in namespace `ai-governance-spike@v1` (confirming PIN + physical touch) and verify `ssh-keygen -Y verify` succeeds on macOS and on an `ubuntu-latest` runner. Report on #238 only: hardware key model, Homebrew and runner OpenSSH versions, `sk-ssh-ed25519@openssh.com` algorithm, confirmation of `verify-required` (PIN + touch), and public key (`.pub`) only. Never commit or share the key stub or private material.
+  Executor: Ky. Depends on: hardware key acquisition + Amendment R1 spec merge. Agents do nothing here. Completing either T1 or T1-FIDO2 unlocks T2.
+  Evidence: Ky's report on #238. Outcomes: Candidate A (FIDO2) works; fallback to T1; or `NO_CHANNEL` (OSA-9.4). Answers D1.
 
 - [ ] **T2. Verifier library, tests first** (OSA-1, OSA-2, OSA-4, OSA-5, OSA-6.4, OSA-9.3)
   Implement the verifier (new unprotected directory, proposed `owner_approval/`, standard library plus the system `ssh-keygen`; candidate chosen by T1) with its tests: record schema and canonicalization, the verification order and each reason, namespace separation, the HOLD on tool outage, replay and revocation logic. Tests use throwaway keys only. Add no change to a workflow or the pinned file. Confirm the runner's `ssh-keygen -Y verify -r` behavior and record the OpenSSH version.
@@ -60,8 +66,9 @@ Dependency order: T1 → T2 → T3 → T4 → T5 → T6.
 | OSA-7 | T4, T6 |
 | OSA-8 | T5, T6 |
 | OSA-9 | T1, T3, T4 |
+| OSA-10 | T1-FIDO2, T2, T3, T4, T5, T6 |
 
-Reverse check: T1 cites OSA-2, 6, 9; T2 cites OSA-1, 2, 4, 5, 6, 9; T3 cites OSA-3, 5; T4 cites OSA-4, 5, 7; T5 cites OSA-8; T6 cites OSA-7, 8.
+Reverse check: T1 cites OSA-2, 6, 9; T1-FIDO2 cites OSA-10.1 to 10.5; T2 cites OSA-1, 2, 4, 5, 6, 9; T3 cites OSA-3, 5; T4 cites OSA-4, 5, 7; T5 cites OSA-8; T6 cites OSA-7, 8.
 
 ## Stop and rollback conditions
 Stop on a missing grant, missing protected-file request, unreadable base, failed required check, or a T1 result of `NO_CHANNEL`. Preserve evidence. Rollback is Ky's revert of the merge. Never replay a possibly completed request, edit a gate or contract to proceed, or ask for a private key.
