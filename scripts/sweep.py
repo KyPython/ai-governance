@@ -147,7 +147,8 @@ def ensure_bump(fn, db, main_sha):
         return "bump-pr", f"bump PR open: {open_prs[0]['html_url']} (pin {main_sha[:7]})"
     body = (f"Bumps the shared governance pin to `{main_sha}` (ai-governance main). Opened by the governance "
             f"sweep (specs/governed-by-default, GBD-3.3). This PR's own `{CHECK}` run uses the new pin. Ky merges; "
-            f"closing it without merging stops the sweep from reopening this SHA.")
+            f"closing it without merging stops the sweep from reopening this SHA.\n\n"
+            f"## Files touched\n\n- `{CALLER}`\n")  # A11Y-9.1: the bump only ever commits the caller
     s, d = api("POST", f"/repos/{fn}/pulls", {"title": f"ci: bump ai-governance to {main_sha[:7]}",
                                               "head": branch, "base": db, "body": body})
     if s not in (200, 201):
