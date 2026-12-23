@@ -1,0 +1,587 @@
+# Shared WCAG 2.2 Level A accessibility gate (specs/accessibility-enforcement, Spec ID A11Y).
+# Thin per-repo callers invoke this with job id `level-a`, so the final aggregator job
+# reports the required check context `level-a / level-a` in every mode (A11Y-3.1).
+#
+# Jobs: classify -> capture -> evaluate -> level-a (if: always()).
+# Gate scripts are loaded from this workflow's own repository and revision
+# (job.workflow_repository @ job.workflow_sha) into $RUNNER_TEMP/gate, and their bytes are
+# checked against GATE_SCRIPT_SHA256 below before any of them runs (A11Y-1.6).
+name: Accessibility gate (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      governance-ref:
+        description: >-
+          Optional legacy pin. Leave empty: scripts always load from job.workflow_sha.
+          A non-empty value that differs from job.workflow_sha fails closed.
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  # sha256sum format ("<digest>  <path relative to the gate checkout>"). Update together with the scripts.
+  GATE_SCRIPT_SHA256: |
+    d58e6a73203cdfdeffe7ed2b5198aaf20d4670ce75ef55acbedc2dc219bf08d1  scripts/accessibility/classify.js
+    baa5361bdd286de6b5357e5b927dd07b68dc799d0ba6dd1e9cf18b9af03c3109  scripts/accessibility/url-validate.js
+    909d8bb8e8f280e5fe992172943e426a41ccf9bbf8d1b89a9b8dab690e0468e3  scripts/accessibility/waivers.js
+    6f6e9fece3a2279c8204344163c2e6cd74c8e97aeaff2036d6a092b3894d41ac  scripts/accessibility/capture.js
+    77fcbc974d57bd0509d906b7764f4d2d233cddca3b6256d706c2c96d5253ae01  scripts/accessibility/evidence.js
+    fdeb7e00dbbdb2f6fde53a68846ff12b8d894be9fa75290d9903b54daf3d4cc1  scripts/accessibility/summary.js
+    dcac6fece7037d102db03fb7b1dbf347de05fafbd6126167d5461588453ef1dd  scripts/accessibility/evaluator.js
+    87bcaf8cb200a93504bea850facf0a81e99b7bbe5f4498d6b2b6210577d28e50  scripts/accessibility/pin-integrity.js
+    22a839690f6193e1e6cd7faeef08d031bd9317f23dbbb926544b86c9639d5220  scripts/accessibility/package.json
+    14ca433a4fa6e87729aea4e54149fd61a8730e588fdd829ff6215b9c4cdd4cf1  scripts/accessibility/package-lock.json
+    b962362ebe7560b534e834c2ede51186c2e3fceb94e12cc434a11180f22391f2  scripts/accessibility/.npmrc
+    30b5f338c05e2021423c43041acca36285fc6571d708059f75f915dc87a0f437  scripts/accessibility/browser-pins.json
+
+jobs:
+  classify:
+    name: classify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.classify.outputs.mode }}
+      valid: ${{ steps.classify.outputs.valid }}
+      rationale: ${{ steps.classify.outputs.rationale }}
+      drift-files: ${{ steps.classify.outputs.drift_files }}
+      error: ${{ steps.classify.outputs.error }}
+      review-path: ${{ steps.classify.outputs.review_path }}
+      requires-owner-proof: ${{ steps.classify.outputs.requires_owner_proof }}
+      head-commit: ${{ steps.classify.outputs.head_commit }}
+    steps:
+      - name: Check out gate scripts at job.workflow_sha
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .a11y-gate
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: scripts/accessibility
+      - name: Verify gate script digests
+        env:
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          gate_dir="$RUNNER_TEMP/gate"
+          rm -rf "$gate_dir"
+          mv "$GITHUB_WORKSPACE/.a11y-gate" "$gate_dir"
+          actual_head="$(git -C "$gate_dir" rev-parse HEAD)"
+          if [ "$actual_head" != "$WORKFLOW_SHA" ]; then
+            echo "::error::Gate checkout is at $actual_head, expected job.workflow_sha $WORKFLOW_SHA"
+            exit 1
+          fi
+          while read -r digest rel; do
+            [ -n "${digest:-}" ] || continue
+            file="$gate_dir/$rel"
+            if [ -L "$file" ] || [ ! -f "$file" ]; then
+              echo "::error::Gate script missing or not a regular file: $rel"
+              exit 1
+            fi
+            actual="$(sha256sum "$file" | cut -d' ' -f1)"
+            if [ "$actual" != "$digest" ]; then
+              echo "::error::Gate script digest mismatch for $rel: expected $digest, got $actual"
+              exit 1
+            fi
+          done <<< "$GATE_SCRIPT_SHA256"
+          printf '%s\n' "$GATE_SCRIPT_SHA256" | jq -Rn '[inputs | select(length > 0) | capture("^(?<d>[0-9a-f]{64})  (?<p>.+)$") | {(.p): .d}] | add' > "$RUNNER_TEMP/gate-manifest.json"
+          echo "GATE_DIR=$gate_dir" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Verify workflow identity (pin-integrity)
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          REQUESTED_GOVERNANCE_REF: ${{ inputs.governance-ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          node "$GATE_DIR/scripts/accessibility/pin-integrity.js" \
+            --workflow-repository "$WORKFLOW_REPOSITORY" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --governance-ref "$REQUESTED_GOVERNANCE_REF" \
+            --caller-sha "$HEAD_SHA" \
+            --gate-dir "$GATE_DIR" \
+            --manifest-file "$RUNNER_TEMP/gate-manifest.json"
+      - name: Check out pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify .a11y.yml
+        id: classify
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HEAD_SHA" ] || [ -z "$BASE_REF" ]; then
+            echo "::error::accessibility.reusable.yml must be called from a pull_request event"
+            exit 1
+          fi
+          out="$RUNNER_TEMP/classify-output.txt"
+          : > "$out"
+          rc=0
+          # Annotations are emitted once, by the level-a aggregator.
+          env -u GITHUB_ACTIONS node "$GATE_DIR/scripts/accessibility/classify.js" \
+            --repo "$GITHUB_WORKSPACE" \
+            --base-ref "$BASE_REF" \
+            --head-ref "$HEAD_SHA" \
+            --github-output "$out" > "$RUNNER_TEMP/classify.json" || rc=$?
+          # classify.json echoes PR-controlled .a11y.yml content; keep it from being read as workflow commands.
+          stop_token="$(openssl rand -hex 16)"
+          echo "::stop-commands::$stop_token"
+          cat "$RUNNER_TEMP/classify.json"
+          echo "::$stop_token::"
+          cat "$out" >> "$GITHUB_OUTPUT"
+          mode="$(sed -n 's/^mode=//p' "$out" | head -n 1)"
+          if [ "$rc" -ne 0 ] && [ "$mode" != "undeclared" ]; then
+            echo "::error::classify.js failed (exit $rc) without producing a classification"
+            exit "$rc"
+          fi
+          echo "Classification: ${mode:-<none>}"
+
+  capture:
+    name: capture
+    needs: [classify]
+    if: needs.classify.outputs.mode == 'ui:true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-name: ${{ steps.capture.outputs.artifact-name }}
+      manifest-sha256: ${{ steps.capture.outputs.manifest-sha256 }}
+      run-id: ${{ steps.capture.outputs.run-id }}
+      run-attempt: ${{ steps.capture.outputs.run-attempt }}
+      capture-status: ${{ steps.capture.outputs.capture-status }}
+      upload-outcome: ${{ steps.upload.outcome }}
+      port: ${{ steps.prep.outputs.port }}
+    steps:
+      - name: Check out gate scripts at job.workflow_sha
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .a11y-gate
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: scripts/accessibility
+      - name: Verify gate script digests
+        env:
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          gate_dir="$RUNNER_TEMP/gate"
+          rm -rf "$gate_dir"
+          mv "$GITHUB_WORKSPACE/.a11y-gate" "$gate_dir"
+          actual_head="$(git -C "$gate_dir" rev-parse HEAD)"
+          if [ "$actual_head" != "$WORKFLOW_SHA" ]; then
+            echo "::error::Gate checkout is at $actual_head, expected job.workflow_sha $WORKFLOW_SHA"
+            exit 1
+          fi
+          while read -r digest rel; do
+            [ -n "${digest:-}" ] || continue
+            file="$gate_dir/$rel"
+            if [ -L "$file" ] || [ ! -f "$file" ]; then
+              echo "::error::Gate script missing or not a regular file: $rel"
+              exit 1
+            fi
+            actual="$(sha256sum "$file" | cut -d' ' -f1)"
+            if [ "$actual" != "$digest" ]; then
+              echo "::error::Gate script digest mismatch for $rel: expected $digest, got $actual"
+              exit 1
+            fi
+          done <<< "$GATE_SCRIPT_SHA256"
+          printf '%s\n' "$GATE_SCRIPT_SHA256" | jq -Rn '[inputs | select(length > 0) | capture("^(?<d>[0-9a-f]{64})  (?<p>.+)$") | {(.p): .d}] | add' > "$RUNNER_TEMP/gate-manifest.json"
+          echo "GATE_DIR=$gate_dir" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Verify workflow identity (pin-integrity)
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          REQUESTED_GOVERNANCE_REF: ${{ inputs.governance-ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          node "$GATE_DIR/scripts/accessibility/pin-integrity.js" \
+            --workflow-repository "$WORKFLOW_REPOSITORY" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --governance-ref "$REQUESTED_GOVERNANCE_REF" \
+            --caller-sha "$HEAD_SHA" \
+            --gate-dir "$GATE_DIR" \
+            --manifest-file "$RUNNER_TEMP/gate-manifest.json"
+      - name: Install pinned scanners from lockfile
+        run: |
+          set -euo pipefail
+          # chromedriver's install script would download an unverified binary; the verified
+          # Chrome for Testing driver below is used instead. The flag and the env override back up
+          # the pinned .npmrc (ignore-scripts=true), which an inherited npm_config_* env could defeat.
+          unset NPM_CONFIG_IGNORE_SCRIPTS
+          export npm_config_ignore_scripts=true
+          npm ci --prefix "$GATE_DIR/scripts/accessibility" --ignore-scripts --no-audit --no-fund
+      - name: Install and verify pinned browser and driver
+        run: |
+          set -euo pipefail
+          # browser-pins.json was digest-verified with the gate scripts; it is the only source of
+          # the Chrome for Testing version and digests (A11Y-1.7).
+          pins="$GATE_DIR/scripts/accessibility/browser-pins.json"
+          jq -e '
+            def hex64: type == "string" and test("^[0-9a-f]{64}$");
+            def entry($name): .[$name] as $e
+              | ($e.url == "https://storage.googleapis.com/chrome-for-testing-public/\(.version)/linux64/\($name)-linux64.zip")
+                and ($e.zip_sha256 | hex64) and ($e.binary_sha256 | hex64)
+                and ($e.binary_path == "\($name)-linux64/\($name)");
+            .schema == 1 and .platform == "linux64"
+              and (.version | type == "string" and test("^[0-9]+(\\.[0-9]+){3}$"))
+              and entry("chrome") and entry("chromedriver")
+          ' "$pins" > /dev/null || { echo "::error::browser-pins.json failed validation"; exit 1; }
+          version="$(jq -r .version "$pins")"
+          browsers="$RUNNER_TEMP/browsers"
+          mkdir -p "$browsers"
+          for name in chrome chromedriver; do
+            curl -fsSL --retry 3 -o "$browsers/$name-linux64.zip" "$(jq -r --arg n "$name" '.[$n].url' "$pins")"
+            printf '%s  %s\n' "$(jq -r --arg n "$name" '.[$n].zip_sha256' "$pins")" "$browsers/$name-linux64.zip" \
+              | sha256sum --check --strict
+            unzip -q "$browsers/$name-linux64.zip" -d "$browsers"
+          done
+          modules="$GATE_DIR/scripts/accessibility/node_modules"
+          axe_cli_version="$(jq -r .version "$modules/@axe-core/cli/package.json")"
+          axe_core_version="$(jq -r .version "$modules/axe-core/package.json")"
+          lhci_cli_version="$(jq -r .version "$modules/@lhci/cli/package.json")"
+          mkdir -p "$RUNNER_TEMP/tools"
+          # capture.js re-verifies these binaries and passes their resolved paths to axe
+          # (--chrome-path, --chromedriver-path) and Lighthouse CI (--chromePath).
+          jq -n \
+            --arg chrome "$browsers/$(jq -r .chrome.binary_path "$pins")" \
+            --arg chromeSha "$(jq -r .chrome.binary_sha256 "$pins")" \
+            --arg driver "$browsers/$(jq -r .chromedriver.binary_path "$pins")" \
+            --arg driverSha "$(jq -r .chromedriver.binary_sha256 "$pins")" \
+            --arg version "$version" \
+            --arg axeCli "$axe_cli_version" \
+            --arg axeCore "$axe_core_version" \
+            --arg lhciCli "$lhci_cli_version" \
+            '{
+              browser: {name: "chrome-for-testing", binaryPath: $chrome, expectedSha256: $chromeSha, expectedVersion: $version},
+              driver: {binaryPath: $driver, expectedSha256: $driverSha, expectedVersion: $version},
+              axeCliVersion: $axeCli,
+              axeCoreVersion: $axeCore,
+              lhciCliVersion: $lhciCli
+            }' > "$RUNNER_TEMP/tools/tools.json"
+      - name: Check out pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Pre-allocate loopback preview port
+        id: prep
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2016 # the single-quoted program is JavaScript, not shell
+          port="$(node --input-type=module -e '
+            const { allocateLoopbackPort } = await import(`${process.env.GATE_DIR}/scripts/accessibility/capture.js`);
+            process.stdout.write(String(await allocateLoopbackPort()));
+          ')"
+          echo "port=$port" >> "$GITHUB_OUTPUT"
+      - name: Build, preview and scan (isolated container)
+        id: capture
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PREVIEW_PORT: ${{ steps.prep.outputs.port }}
+        run: |
+          set -euo pipefail
+          node "$GATE_DIR/scripts/accessibility/capture.js" \
+            --config "$GITHUB_WORKSPACE/.a11y.yml" \
+            --evidence-root "$RUNNER_TEMP/evidence" \
+            --workspace "$GITHUB_WORKSPACE" \
+            --gate-dir "$GATE_DIR" \
+            --run-id "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --commit-sha "$HEAD_SHA" \
+            --port "$PREVIEW_PORT" \
+            --tools-json "$RUNNER_TEMP/tools/tools.json" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Remove preview container
+        if: always()
+        run: docker rm -f "a11y-preview-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" > /dev/null 2>&1 || true
+      - name: Upload evidence
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.capture.outputs.artifact-name || format('a11y-evidence-{0}-{1}', github.run_id, github.run_attempt) }}
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+  evaluate:
+    name: evaluate
+    needs: [classify, capture]
+    if: always() && needs.classify.outputs.mode == 'ui:true' && needs.capture.outputs.artifact-id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      passed: ${{ steps.evaluate.outputs.passed }}
+      verdict: ${{ steps.evaluate.outputs.verdict }}
+      evaluation-json: ${{ steps.handoff.outputs.evaluation-json }}
+    steps:
+      - name: Check out gate scripts at job.workflow_sha
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .a11y-gate
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: scripts/accessibility
+      - name: Verify gate script digests
+        env:
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          gate_dir="$RUNNER_TEMP/gate"
+          rm -rf "$gate_dir"
+          mv "$GITHUB_WORKSPACE/.a11y-gate" "$gate_dir"
+          actual_head="$(git -C "$gate_dir" rev-parse HEAD)"
+          if [ "$actual_head" != "$WORKFLOW_SHA" ]; then
+            echo "::error::Gate checkout is at $actual_head, expected job.workflow_sha $WORKFLOW_SHA"
+            exit 1
+          fi
+          while read -r digest rel; do
+            [ -n "${digest:-}" ] || continue
+            file="$gate_dir/$rel"
+            if [ -L "$file" ] || [ ! -f "$file" ]; then
+              echo "::error::Gate script missing or not a regular file: $rel"
+              exit 1
+            fi
+            actual="$(sha256sum "$file" | cut -d' ' -f1)"
+            if [ "$actual" != "$digest" ]; then
+              echo "::error::Gate script digest mismatch for $rel: expected $digest, got $actual"
+              exit 1
+            fi
+          done <<< "$GATE_SCRIPT_SHA256"
+          printf '%s\n' "$GATE_SCRIPT_SHA256" | jq -Rn '[inputs | select(length > 0) | capture("^(?<d>[0-9a-f]{64})  (?<p>.+)$") | {(.p): .d}] | add' > "$RUNNER_TEMP/gate-manifest.json"
+          echo "GATE_DIR=$gate_dir" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Verify workflow identity (pin-integrity)
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          REQUESTED_GOVERNANCE_REF: ${{ inputs.governance-ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          node "$GATE_DIR/scripts/accessibility/pin-integrity.js" \
+            --workflow-repository "$WORKFLOW_REPOSITORY" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --governance-ref "$REQUESTED_GOVERNANCE_REF" \
+            --caller-sha "$HEAD_SHA" \
+            --gate-dir "$GATE_DIR" \
+            --manifest-file "$RUNNER_TEMP/gate-manifest.json"
+      - name: Check out pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download evidence by immutable artifact-id
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          artifact-ids: ${{ needs.capture.outputs.artifact-id }}
+          path: ${{ runner.temp }}/evidence-download
+      - name: Evaluate evidence
+        id: evaluate
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ARTIFACT_ID: ${{ needs.capture.outputs.artifact-id }}
+          ARTIFACT_NAME: ${{ needs.capture.outputs.artifact-name }}
+          MANIFEST_SHA256: ${{ needs.capture.outputs.manifest-sha256 }}
+          UPLOAD_OUTCOME: ${{ needs.capture.outputs.upload-outcome }}
+          PREVIEW_PORT: ${{ needs.capture.outputs.port }}
+        run: |
+          set -euo pipefail
+          download="$RUNNER_TEMP/evidence-download"
+          evidence_dir="$download"
+          if [ ! -f "$download/manifest.json" ] && [ -n "$ARTIFACT_NAME" ] && [ -f "$download/$ARTIFACT_NAME/manifest.json" ]; then
+            evidence_dir="$download/$ARTIFACT_NAME"
+          fi
+          upload_succeeded=false
+          if [ "$UPLOAD_OUTCOME" = "success" ]; then
+            upload_succeeded=true
+          fi
+          args=(
+            --evidence-dir "$evidence_dir"
+            --upload-succeeded "$upload_succeeded"
+            --artifact-id "$ARTIFACT_ID"
+            --artifact-name "$ARTIFACT_NAME"
+            --manifest-sha256 "$MANIFEST_SHA256"
+            --run-id "$GITHUB_RUN_ID"
+            --attempt "$GITHUB_RUN_ATTEMPT"
+            --head-sha "$HEAD_SHA"
+            --governance-checkout-succeeded true
+            --config "$GITHUB_WORKSPACE/.a11y.yml"
+            --repository "$GITHUB_REPOSITORY"
+            --repo "$GITHUB_WORKSPACE"
+            --base-ref "$BASE_REF"
+            --head-ref "$HEAD_SHA"
+            --github-output "$GITHUB_OUTPUT"
+            --github-step-summary "$RUNNER_TEMP/evaluate-summary.md"
+          )
+          if [ -n "$PREVIEW_PORT" ]; then
+            args+=(--ephemeral-port "$PREVIEW_PORT")
+          fi
+          # Annotations and the job summary are emitted once, by the level-a aggregator.
+          env -u GITHUB_ACTIONS node "$GATE_DIR/scripts/accessibility/evaluator.js" "${args[@]}" > "$RUNNER_TEMP/evaluation.json"
+      - name: Hand off evaluation to level-a
+        id: handoff
+        if: always() && steps.evaluate.outcome != 'skipped'
+        run: |
+          set -euo pipefail
+          compact="$RUNNER_TEMP/evaluation-handoff.json"
+          jq -c '{
+            passed, verdict, corruptEvidence, failureCode, failureCodes, errors, stageErrors,
+            urlResults, artifact,
+            summaryInput: {pr: .summaryInput.pr, completeness: .summaryInput.completeness, exemptions: .summaryInput.exemptions}
+          }' "$RUNNER_TEMP/evaluation.json" > "$compact"
+          # Job outputs are capped at 1 MB per job; GitHub drops oversized outputs instead of failing,
+          # which would let level-a aggregate without the evaluation. Fail closed well below the cap.
+          size="$(wc -c < "$compact")"
+          if [ "$size" -gt 900000 ]; then
+            echo "::error::Evaluation handoff is $size bytes, over the 900000-byte job-output budget"
+            exit 1
+          fi
+          delimiter="ghadelimiter_$(openssl rand -hex 16)"
+          {
+            echo "evaluation-json<<$delimiter"
+            cat "$compact"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+
+  level-a:
+    name: level-a
+    needs: [classify, capture, evaluate]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out gate scripts at job.workflow_sha
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .a11y-gate
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: scripts/accessibility
+      - name: Verify gate script digests
+        env:
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          gate_dir="$RUNNER_TEMP/gate"
+          rm -rf "$gate_dir"
+          mv "$GITHUB_WORKSPACE/.a11y-gate" "$gate_dir"
+          actual_head="$(git -C "$gate_dir" rev-parse HEAD)"
+          if [ "$actual_head" != "$WORKFLOW_SHA" ]; then
+            echo "::error::Gate checkout is at $actual_head, expected job.workflow_sha $WORKFLOW_SHA"
+            exit 1
+          fi
+          while read -r digest rel; do
+            [ -n "${digest:-}" ] || continue
+            file="$gate_dir/$rel"
+            if [ -L "$file" ] || [ ! -f "$file" ]; then
+              echo "::error::Gate script missing or not a regular file: $rel"
+              exit 1
+            fi
+            actual="$(sha256sum "$file" | cut -d' ' -f1)"
+            if [ "$actual" != "$digest" ]; then
+              echo "::error::Gate script digest mismatch for $rel: expected $digest, got $actual"
+              exit 1
+            fi
+          done <<< "$GATE_SCRIPT_SHA256"
+          printf '%s\n' "$GATE_SCRIPT_SHA256" | jq -Rn '[inputs | select(length > 0) | capture("^(?<d>[0-9a-f]{64})  (?<p>.+)$") | {(.p): .d}] | add' > "$RUNNER_TEMP/gate-manifest.json"
+          echo "GATE_DIR=$gate_dir" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Verify workflow identity (pin-integrity)
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          REQUESTED_GOVERNANCE_REF: ${{ inputs.governance-ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          node "$GATE_DIR/scripts/accessibility/pin-integrity.js" \
+            --workflow-repository "$WORKFLOW_REPOSITORY" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --governance-ref "$REQUESTED_GOVERNANCE_REF" \
+            --caller-sha "$HEAD_SHA" \
+            --gate-dir "$GATE_DIR" \
+            --manifest-file "$RUNNER_TEMP/gate-manifest.json"
+      - name: Aggregate stage results and write summary
+        id: aggregate
+        env:
+          MODE: ${{ needs.classify.outputs.mode }}
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          CLASSIFY_ERROR: ${{ needs.classify.outputs.error }}
+          RATIONALE: ${{ needs.classify.outputs.rationale }}
+          DRIFT_FILES: ${{ needs.classify.outputs.drift-files }}
+          CAPTURE_RESULT: ${{ needs.capture.result }}
+          CAPTURE_STATUS: ${{ needs.capture.outputs.capture-status }}
+          UPLOAD_OUTCOME: ${{ needs.capture.outputs.upload-outcome }}
+          EVALUATE_RESULT: ${{ needs.evaluate.result }}
+          EVALUATE_PASSED: ${{ needs.evaluate.outputs.passed }}
+          EVALUATION_JSON: ${{ needs.evaluate.outputs.evaluation-json }}
+        run: |
+          set -euo pipefail
+          args=(
+            --stage-gate
+            --mode "${MODE:-undeclared}"
+            --classify-result "$CLASSIFY_RESULT"
+            --capture-result "$CAPTURE_RESULT"
+            --upload-result "$UPLOAD_OUTCOME"
+            --evaluate-result "$EVALUATE_RESULT"
+            --github-step-summary "$GITHUB_STEP_SUMMARY"
+            --emit-annotations
+          )
+          if [ -n "$CAPTURE_STATUS" ]; then args+=(--capture-status "$CAPTURE_STATUS"); fi
+          if [ -n "$EVALUATE_PASSED" ]; then args+=(--evaluate-passed "$EVALUATE_PASSED"); fi
+          if [ -n "$RATIONALE" ]; then args+=(--rationale "$RATIONALE"); fi
+          if [ -n "$DRIFT_FILES" ]; then args+=(--drift-files-json "$DRIFT_FILES"); fi
+          if [ -n "$CLASSIFY_ERROR" ]; then args+=(--classification-error "$CLASSIFY_ERROR"); fi
+          if [ -n "$EVALUATION_JSON" ]; then
+            printf '%s' "$EVALUATION_JSON" > "$RUNNER_TEMP/evaluation-handoff.json"
+            args+=(--evaluation-json "$RUNNER_TEMP/evaluation-handoff.json")
+          fi
+          rc=0
+          node "$GATE_DIR/scripts/accessibility/evaluator.js" "${args[@]}" > "$RUNNER_TEMP/level-a.json" || rc=$?
+          grep -E '^::warning::' "$RUNNER_TEMP/level-a.json" || true
+          exit "$rc"
+      - name: Report fail-closed bootstrap
+        if: failure() && steps.aggregate.outcome == 'skipped'
+        run: |
+          {
+            echo "## 1. Verdict and completeness"
+            echo ""
+            echo "**FAIL** — level-a failed closed. See this job's log for the gate bootstrap, pin-integrity, or aggregation error."
+          } >> "$GITHUB_STEP_SUMMARY"
