@@ -844,14 +844,14 @@ jobs:
           if is_pr:
               base = git("merge-base", os.environ.get("PR_BASE_SHA", ""), os.environ.get("PR_HEAD_SHA", "")).strip()
               if base:
-                  changed = [l for l in git("diff", "--name-only", "--diff-filter=ACDMR", f"{base}..{os.environ['PR_HEAD_SHA']}").splitlines() if l]
+                  changed = [l for l in git("diff", "--name-only", "--diff-filter=ACDMR", "--ignore-submodules=none", f"{base}..{os.environ['PR_HEAD_SHA']}").splitlines() if l]
                   have_range = True
               else:
                   warn("Could not compute PR merge-base; skipping changed-file checks.")
           elif event == "push":
               before, after = os.environ.get("PUSH_BEFORE", ""), os.environ.get("PUSH_AFTER", "")
               if before and set(before) != {"0"} and subprocess.run(["git", "cat-file", "-e", before + "^{commit}"]).returncode == 0:
-                  changed = [l for l in git("diff", "--name-only", "--diff-filter=ACDMR", f"{before}..{after}").splitlines() if l]
+                  changed = [l for l in git("diff", "--name-only", "--diff-filter=ACDMR", "--ignore-submodules=none", f"{before}..{after}").splitlines() if l]
                   have_range = True
 
           # 3. Workflow security baseline: explicit permissions + SHA-pinned `uses:`.
@@ -1001,8 +1001,70 @@ jobs:
                           return False
                   return False
 
+              # OD-3 (A11Y-1.3, A11Y-1.4): only a first, schema-valid, command-free `ui: false` root `.a11y.yml`
+              # takes the lighter review path. Edits to an existing declaration, `ui: true -> false` downgrades,
+              # build/preview commands, anything outside the strict subset below, and `.a11y-exempt.yml` stay code.
+              def a11y_no_ui_declaration(text):
+                  # Reject tabs, C0/C1/DEL control chars, non-YAML line breaks, and BOM/non-chars so this
+                  # stdlib subset never accepts input rejected or reinterpreted by YAML 1.2 / classify.js.
+                  if re.search(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ufeff\ufffe\uffff]", text):
+                      return False
+                  doc = {}
+                  lines = re.split(r"\r\n|\n|\r", text)
+                  if lines and lines[0].rstrip(" ") == "---":
+                      lines = lines[1:]
+                  for line in lines:
+                      if not line.strip(" ") or re.match(r" *#", line):
+                          continue
+                      m = re.fullmatch(r"([a-z_]+): +(.*?) *", line)
+                      if not m or m.group(1) in doc:
+                          return False
+                      key, raw = m.groups()
+                      q = re.fullmatch(r"(?:\"([^\"\\]*)\"|'([^']*)')(?: +#.*)?", raw)
+                      if q:
+                          doc[key] = ("str", q.group(1) if q.group(1) is not None else q.group(2))
+                          continue
+                      raw = re.sub(r" +#.*$", "", raw)
+                      if not raw or raw[0] in "-?:,[]{}#&*!|>'\"%@`" or re.search(r"^\s|\s$|:\s|\s#", raw) or raw.endswith(":"):
+                          return False
+                      if raw == "false":
+                          doc[key] = ("bool", False)
+                      elif re.fullmatch(r"(?i)null|~|true|false|yes|no|on|off|y|n|=|<<|[-+]?(\d[\d_]*(\.[\d_]*)?|\._*\d[\d_]*)([eE][-+]?\d[\d_]*)?|[-+]?\.(inf|nan)|[-+]?0x[0-9a-f_]+|[-+]?0o[0-7_]+|[-+]?0b[01_]+|[-+]?\d[\d_]*(:[0-5]?\d)+(\.[\d_]*)?|\d{4}-\d{1,2}-\d{1,2}([Tt ]+\d{1,2}:\d{2}:\d{2}(\.\d*)?( *(Z|[-+]\d{1,2}(:\d{2})?))?)?", raw):
+                          return False
+                      else:
+                          doc[key] = ("str", raw)
+                  return (set(doc) == {"ui", "rationale"} and doc["ui"] == ("bool", False)
+                          and doc["rationale"][0] == "str" and bool(doc["rationale"][1].strip()))
+
+              def first_no_ui_declaration(f):
+                  head = os.environ.get("PR_HEAD_SHA", "")
+                  if f != ".a11y.yml" or not base or not head:
+                      return False
+                  for rev in (base, os.environ.get("PR_BASE_SHA", "")):
+                      if not rev or subprocess.run(["git", "cat-file", "-e", f"{rev}^{{commit}}"], capture_output=True).returncode != 0:
+                          return False
+                      if subprocess.run(["git", "cat-file", "-e", f"{rev}:{f}"], capture_output=True).returncode == 0:
+                          return False
+                  if f"A\t{f}" not in git("diff", "--name-status", "--diff-filter=ACDMR", "--ignore-submodules=none", "-M", f"{base}..{head}").splitlines():
+                      return False
+                  if not re.fullmatch(r"100644 blob [0-9a-f]+\t" + re.escape(f), git("ls-tree", head, "--", f).strip()):
+                      return False
+                  blob = subprocess.run(["git", "show", f"{head}:{f}"], capture_output=True)
+                  if blob.returncode != 0:
+                      return False
+                  try:
+                      text = blob.stdout.decode("utf-8")
+                  except UnicodeDecodeError:
+                      return False
+                  return a11y_no_ui_declaration(text)
+
+              od3_first = ".a11y.yml" in changed and first_no_ui_declaration(".a11y.yml")
+              if od3_first:
+                  warn("OD-3 (A11Y-1.3): `.a11y.yml` is a first, command-free `ui: false` declaration and takes the lighter review path; owner review notice: Ky must review the declared rationale before merging.")
+
               def exempt(f):
                   return bool(DOC_RE.search(f) or META_RE.search(f) or CONFIG_RE.search(f) or LOCK_RE.search(f)
+                              or (f == ".a11y.yml" and od3_first)
                               or re.search(r"(^|/)requirements[\w.-]*\.txt$", f) or dependency_only_manifest(f)
                               or (os.environ.get("REPO") == "KyPython/ai-governance" and f in ("roles.yml", "delegations.yml")))
 
@@ -1377,7 +1439,7 @@ jobs:
               b4 = os.environ.get("PUSH_BEFORE", "")
               rng = f"{b4}..{os.environ.get('PUSH_AFTER', '')}" if b4 and set(b4) != {"0"} else ""
           added = deleted = files = 0
-          for row in (git("diff", "--numstat", rng).splitlines() if rng else []):
+          for row in (git("diff", "--numstat", "--ignore-submodules=none", rng).splitlines() if rng else []):
               parts = row.split("\t")
               if len(parts) < 3:
                   continue
