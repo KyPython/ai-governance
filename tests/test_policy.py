@@ -222,6 +222,164 @@ class SpecGate(Base):
         self.assertEqual(code, 0, out); self.assertIn("spec-only PR", out); self.assertIn("role gate: every PR opener", out)
 
 
+NO_UI = "# accessibility declaration\nui: false\nrationale: CLI-only library; serves no web UI\n"
+UI = "ui: true\nbuild: npm run build\npreview: npm run preview\nurls:\n  - http://localhost:4173/\n"
+
+
+class A11yConfigReview(Base):
+    """OD-3 lighter review path for `.a11y.yml` (specs/accessibility-enforcement, A11Y-1.3, A11Y-1.4)."""
+
+    def assert_code(self, out, paths):
+        self.assertIn("Code paths requiring a spec: " + ", ".join(paths), out)
+        self.assertIn("references no spec", out)
+
+    def test_OD_3_A11Y_1_3_first_command_free_ui_false_declaration_is_exempt(self):
+        # (a) OD-3 / A11Y-1.3: a new, schema-valid, command-free `ui: false` declaration skips the spec gate.
+        for text in (NO_UI, "---\nui: false  # no UI\nrationale: \"Backend worker; no pages\"\n",
+                     "rationale: 'docs: none'\nui: false\n", "ui: false\nrationale: Doesn't serve web UI\n",
+                     "ui: false\r\nrationale: CLI tool\r\n"):
+            with self.subTest(text=text):
+                r = self.repo(); r.write({".a11y.yml": text})
+                code, out = r.policy(body="Relates to #344", title="chore: declare no UI", author=CURSOR, opener="cursor[bot]")
+                self.assertEqual(code, 0, out); self.assertIn("exempt by path rule", out)
+                self.assertIn("OD-3 (A11Y-1.3)", out); self.assertIn("owner review notice", out)
+
+    def test_OD_3_A11Y_1_3_docs_plus_first_ui_false_declaration_is_exempt(self):
+        # OD-3: mixed with already-exempt docs, the declaration keeps the lighter path.
+        r = self.repo(); r.write({".a11y.yml": NO_UI, "README.md": "# x\n"})
+        code, out = r.policy(body="Relates to #344", title="docs: declare no UI")
+        self.assertEqual(code, 0, out); self.assertIn("exempt by path rule", out)
+
+    def test_OD_3_A11Y_1_2_declaration_with_build_or_preview_commands_is_code(self):
+        # (b) OD-3: config additions supplying build or preview commands take the ordinary code-review path.
+        for text in (UI, NO_UI + "build: npm run build\n", NO_UI + "preview: npx serve\n"):
+            with self.subTest(text=text):
+                r = self.repo(); r.write({".a11y.yml": text})
+                code, out = r.policy(body="Closes #1", title="chore: declare a11y")
+                self.assertEqual(code, 1, out); self.assert_code(out, [".a11y.yml"])
+                self.assertNotIn("OD-3 (A11Y-1.3)", out)
+
+    def test_OD_3_A11Y_7_2_ui_true_to_false_downgrade_is_code(self):
+        # (c) OD-3 / A11Y-7.2: downgrading a base `ui: true` declaration never takes the lighter path.
+        r = self.repo({".a11y.yml": UI}); r.write({".a11y.yml": NO_UI})
+        code, out = r.policy(body="Closes #1", title="chore: drop UI scans")
+        self.assertEqual(code, 1, out); self.assert_code(out, [".a11y.yml"])
+
+    def test_OD_3_mixed_pr_with_code_keeps_ordinary_gates(self):
+        # (d) OD-3: mixed PRs retain ordinary review for all other changes.
+        r = self.repo(); r.write({".a11y.yml": NO_UI, "src/app.js": "export const x = 2;\n"})
+        code, out = r.policy(body="Closes #1", title="feat(app): change")
+        self.assertEqual(code, 1, out); self.assert_code(out, ["src/app.js"])
+
+    def test_OD_3_A11Y_4_1_a11y_exempt_yml_is_never_exempt(self):
+        # (e) OD-3 / A11Y-4.1: waiver changes are reviewed separately and always stay code.
+        for files in ({".a11y-exempt.yml": "waivers: []\n"}, {".a11y.yml": NO_UI, ".a11y-exempt.yml": "waivers: []\n"}):
+            with self.subTest(files=sorted(files)):
+                r = self.repo(); r.write(files)
+                code, out = r.policy(body="Closes #1", title="chore: waivers")
+                self.assertEqual(code, 1, out); self.assert_code(out, [".a11y-exempt.yml"])
+
+    def test_OD_3_editing_existing_declaration_is_code(self):
+        # (f) OD-3: other edits to an existing declaration follow ordinary review, even ui:false -> ui:false.
+        r = self.repo({".a11y.yml": NO_UI}); r.write({".a11y.yml": "ui: false\nrationale: still no UI\n"})
+        code, out = r.policy(body="Closes #1", title="chore: reword rationale")
+        self.assertEqual(code, 1, out); self.assert_code(out, [".a11y.yml"])
+
+    def test_OD_3_A11Y_1_4_schema_invalid_or_unsupported_declaration_is_code(self):
+        # OD-3 / A11Y-1.4: only a schema-valid declaration qualifies; anything else stays code (fail closed).
+        for text in ("ui: false\n", "ui: false\nrationale: \"\"\n", "ui: false\nrationale: true\n", "ui: \"false\"\nrationale: x\n",
+                     "ui: false\nrationale: x\nurls:\n  - http://localhost/\n", "ui: false\nrationale: x\nowner: me\n",
+                     "ui: false\nrationale: |\n  multi\n", "ui: false\nui: false\nrationale: x\n", "{ui: false, rationale: x}\n"):
+            with self.subTest(text=text):
+                r = self.repo(); r.write({".a11y.yml": text})
+                code, out = r.policy(body="Closes #1", title="chore: declare a11y")
+                self.assertEqual(code, 1, out); self.assert_code(out, [".a11y.yml"])
+
+    def test_OD_3_only_root_new_regular_file_qualifies(self):
+        # OD-3: a nested declaration, a symlink, or a file renamed into `.a11y.yml` is not a first declaration.
+        r = self.repo(); r.write({"pkg/.a11y.yml": NO_UI})
+        code, out = r.policy(body="Closes #1", title="chore: declare a11y")
+        self.assertEqual(code, 1, out); self.assert_code(out, ["pkg/.a11y.yml"])
+
+        r = self.repo({"notes.yml": NO_UI}); (r.dir / ".a11y.yml").symlink_to("notes.yml")
+        code, out = r.policy(body="Closes #1", title="chore: declare a11y")
+        self.assertEqual(code, 1, out); self.assert_code(out, [".a11y.yml"])
+
+        r = self.repo({"src/settings.yml": NO_UI}); sh(r.dir, "git", "mv", "src/settings.yml", ".a11y.yml")
+        code, out = r.policy(body="Closes #1", title="chore: declare a11y")
+        self.assertEqual(code, 1, out); self.assert_code(out, [".a11y.yml"])
+
+        r = self.repo({"docs/template.md": NO_UI})
+        sh(r.dir, "git", "config", "diff.renames", "false")
+        sh(r.dir, "git", "mv", "docs/template.md", ".a11y.yml")
+        code, out = r.policy(body="Closes #1", title="chore: declare a11y")
+        self.assertEqual(code, 1, out); self.assert_code(out, [".a11y.yml"])
+        self.assertNotIn("OD-3 (A11Y-1.3)", out)
+
+    def test_OD_3_A11Y_1_3_submodule_update_with_ignore_all_is_not_exempt(self):
+        # OD-3 / A11Y-1.3: a submodule pointer bump cannot hide behind `.gitmodules` `ignore = all`
+        # or `diff.ignoreSubmodules = all` and ride a first `ui: false` `.a11y.yml` past code/spec gates.
+        for mode in ("gitmodules", "git_config"):
+            with self.subTest(mode=mode):
+                r = self.repo()
+                sh(r.dir, "git", "checkout", "-q", "main")
+                (r.dir / "vendor/sub").mkdir(parents=True)
+                if mode == "gitmodules":
+                    r.write({".gitmodules": '[submodule "vendor/sub"]\n\tpath = vendor/sub\n\turl = https://example.com/sub.git\n\tignore = all\n'})
+                else:
+                    sh(r.dir, "git", "config", "diff.ignoreSubmodules", "all")
+                sh(r.dir, "git", "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendor/sub")
+                r.base = r.commit("add submodule")
+                sh(r.dir, "git", "checkout", "-q", "-B", "feature")
+                r.write({".a11y.yml": NO_UI})
+                sh(r.dir, "git", "update-index", "--cacheinfo", f"160000,{'2' * 40},vendor/sub")
+                code, out = r.policy(body="Relates to #344", title="chore: declare no UI", author=CURSOR, opener="cursor[bot]")
+                self.assertEqual(code, 1, out); self.assert_code(out, ["vendor/sub"])
+
+    def test_OD_3_A11Y_1_4_invalid_yaml_controls_tabs_and_whitespace_are_rejected(self):
+        # OD-3 / A11Y-1.4: reject tabs, non-YAML control/line-break characters, NBSP blank lines,
+        # and non-string YAML scalars/constructors so governance stays strictly inside YAML 1.2 & classify.js.
+        bad_cases = (
+            "ui: false\nrationale: CLI:\tno web UI\n",
+            "\t# comment\nui: false\nrationale: CLI\n",
+            "ui:\tfalse\nrationale:\tCLI tool\n",
+            "ui: false\x0crationale: CLI tool\n",
+            "ui: false\x0brationale: CLI tool\n",
+            "ui: false\x1erationale: CLI tool\n",
+            "ui: false\n\u00a0\nrationale: CLI\n",
+            "---\u00a0\nui: false\nrationale: CLI\n",
+            'ui: false\nrationale: "CLI\x00tool"\n',
+            "ui: false\nrationale: 'CLI\x00tool'\n",
+            'ui: false\nrationale: "CLI\x7ftool"\n',
+            "ui: false\x85rationale: CLI tool\n",
+            "ui: false\u2028rationale: CLI tool\n",
+            "ui: false\nrationale: 2026-12-20\n",
+            "ui: false\nrationale: -0x10\n",
+            "ui: false\nrationale: 1:30\n",
+            "ui: false\nrationale: 1:05._5\n",
+            "ui: false\nrationale: ._5\n",
+            "ui: false\nrationale: =\n",
+            "ui: false\nrationale: <<\n",
+            "ui: false\nrationale: CLI:\u00a0no web UI\n",
+            "ui: false\nrationale: \u00a0123\n",
+            "ui: false\nrationale: false\u00a0\n",
+            "ui: false\nrationale: \u00a0[broken\n",
+            "ui: false\nrationale: \u3000true\n",
+            "ui: false\nrationale: CLI\u00a0# comment\n",
+        )
+        for text in bad_cases:
+            with self.subTest(text=text):
+                r = self.repo(); r.write({".a11y.yml": text})
+                code, out = r.policy(body="Closes #1", title="chore: declare a11y")
+                self.assertEqual(code, 1, out); self.assert_code(out, [".a11y.yml"])
+                self.assertNotIn("OD-3 (A11Y-1.3)", out)
+        with self.subTest(text="invalid_utf8"):
+            r = self.repo(); (r.dir / ".a11y.yml").write_bytes(b"ui: false\nrationale: \xff\n")
+            code, out = r.policy(body="Closes #1", title="chore: declare a11y")
+            self.assertEqual(code, 1, out); self.assert_code(out, [".a11y.yml"])
+            self.assertNotIn("OD-3 (A11Y-1.3)", out)
+
+
 class RoleGate(Base):
     def test_GATE_3_1_spec_change_committed_by_coder_fails(self):
         r = self.repo(); r.write({"specs/demo/requirements.md": SPEC})
