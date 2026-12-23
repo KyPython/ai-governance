@@ -1,4 +1,4 @@
-inspect-ai==0.3.296
+inspect-ai==0.3.298
 pytest==9.2.0
 pandas==3.1.2
 pyarrow==26.0.1
