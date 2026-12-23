@@ -109,7 +109,8 @@ class FakeGitHub:
         if rest == "/pulls":
             if method == "POST":
                 pr = {"head": {"ref": body["head"], "repo": {"full_name": fn}}, "base": {"ref": body["base"]}, "state": "open",
-                      "merged_at": None, "html_url": f"https://github.com/{fn}/pull/{len(self.prs[fn]) + 1}", "title": body["title"]}
+                      "merged_at": None, "html_url": f"https://github.com/{fn}/pull/{len(self.prs[fn]) + 1}", "title": body["title"],
+                      "body": body.get("body")}
                 self.prs[fn].append(pr); return 201, pr
             state = qs.get("state", "open")
             items = [x for x in self.prs[fn] if state == "all" or x.get("state", "open") == state]
@@ -163,6 +164,23 @@ class Sweep(unittest.TestCase):
         r2 = self.run_sweep(gh)
         self.assertEqual(len(gh.prs["KyPython/a"]), 1, "a second sweep must not open a duplicate PR")
         self.assertIn("bump PR open", self.row(r2.stdout, "KyPython/a"))
+
+    def test_A11Y_9_1_bump_pr_body_lists_exactly_the_files_it_changes(self):
+        gh = FakeGitHub(self); gh.add_repo("KyPython/a", pin=OLD)
+        self.run_sweep(gh)
+        branch = "ci/bump-ai-governance-ccccccc"
+        changed = sorted({p[len("/repos/KyPython/a/contents/"):] for m, p, b in gh.log
+                          if m == "PUT" and p.startswith("/repos/KyPython/a/contents/") and (b or {}).get("branch") == branch})
+        self.assertEqual(changed, [CALLER])
+        body = gh.prs["KyPython/a"][0]["body"]
+        # A11Y-9.1 / A11Y-9.2: diff-hygiene reads every non-empty line after the heading, up to the next
+        # level 2-6 heading, as a path once the bullet marker and backticks are stripped.
+        lines = body.splitlines()
+        start = lines.index("## Files touched") + 1
+        end = next((i for i in range(start, len(lines)) if re.match(r"#{2,6}(\s|$)", lines[i])), len(lines))
+        section = [l for l in lines[start:end] if l.strip()]
+        self.assertEqual(section, [f"- `{CALLER}`"])
+        self.assertEqual([re.sub(r"^[-*]\s*", "", l).replace("`", "") for l in section], changed)
 
     def test_GBD_3_3_existing_bump_pr_is_updated_not_duplicated(self):
         gh = FakeGitHub(self); gh.add_repo("KyPython/b", pin=OLD)
