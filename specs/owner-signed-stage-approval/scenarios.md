@@ -1,5 +1,6 @@
 <!-- KIRO-AUTHORED SPEC (spec-author subagent) — HUMAN ADOPTION/MERGE PENDING. Not an owner approval. Drafted 2026-11-28; model ID not exposed. Issue: #238. Source: KyPython/ai-governance@90bcd70. -->
 <!-- Completion: no completion contract; not gate-verified. -->
+<!-- Amendment R1 (FIDO2 hardware security key signer, OSA-10 / A19 / T1-FIDO2): AI-DRAFT prepared out-of-Git by Antigravity on 2026-12-21 for Ky review and personal owner-override PR; preserves OSA-1 through OSA-9 unchanged. Not an owner approval. -->
 
 # Scenarios: Owner-signed stage approval
 
@@ -36,9 +37,10 @@ Then it passes with "signature verified against the key pinned on main", record 
 | A16 | A record with a missing or mistyped field (for example no `nonce`) with a valid signature | `OWNER_SIGNATURE_INVALID` |
 | A17 | A verifier configured to read the pinned file from the PR head | Test fails the implementation (OSA-3.1); the shipped verifier reads `main` only |
 | A18 | An agent-prepared unsigned record, correctly filled | `OWNER_SIGNATURE_MISSING`; no agent output calls it an approval (OSA-6.3) |
+| A19 | A FIDO2 `sk-*` signature created without user verification (`verify-required`) when `verify-required` is enforced in `allowed_signers`, or signed under an alternate FIDO application/namespace (e.g., `ai-governance-spike@v1` or `lamportlogic-mutation-grant@v1`) | `OWNER_SIGNATURE_INVALID` (OSA-10.1, OSA-10.2) |
 
 ## Controls
-- C1 An always-pass verifier fails A1 to A16 and A18. An always-deny verifier fails P1 (OSA-8.2).
+- C1 An always-pass verifier fails A1 to A16, A18, and A19. An always-deny verifier fails P1 (OSA-8.2, OSA-10.1).
 - C2 Repository scan of the demonstration PRs finds no private key material (OSA-6.1, OSA-8.3).
 - C3 Demonstration evidence is reproducible by a reviewer who is not its author (OSA-8.4).
 
@@ -55,6 +57,7 @@ Then it passes with "signature verified against the key pinned on main", record 
 | A12 | OSA-2 |
 | A13 | OSA-4.5 |
 | A18 | OSA-6.2, OSA-6.3 |
+| A19 | OSA-10.1, OSA-10.2 |
 
 ## Status
 RUNTIME ACCEPTANCE NOT RUN. Until the T5 demonstration, B1 stays `UNVERIFIABLE_APPROVER` and ESE-17.3 stays BLOCKED.
