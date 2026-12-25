@@ -164,9 +164,9 @@ function stepById(id) {
 /**
  * Execute a workflow shell step with the runner's default bash flags and a stub `gh`.
  * @param {Record<string, unknown>} step
- * @param {{ env: Record<string, string>, routes?: [string, unknown][] }} opts
+ * @param {{ env: Record<string, string>, routes?: [string, unknown][], job?: string }} opts
  */
-function runStep(step, { env, routes = [] }) {
+function runStep(step, { env, routes = [], job = "reporter" }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a11y-human-review-"));
   const bin = path.join(dir, "bin");
   fs.mkdirSync(bin);
@@ -199,7 +199,7 @@ function runStep(step, { env, routes = [] }) {
   fs.writeFileSync(githubOutput, "");
 
   for (const key of Object.keys(env)) {
-    const declared = { ...(workflow.jobs.reporter.env ?? {}), ...(step.env ?? {}) };
+    const declared = { ...(workflow.jobs[job].env ?? {}), ...(step.env ?? {}) };
     assert.ok(Object.hasOwn(declared, key), `test supplies env '${key}' that the step does not declare`);
   }
 
@@ -242,10 +242,12 @@ const prJson = (overrides = {}) => ({
   ...overrides,
 });
 
-test("A11Y-3.3: triggers only on workflow_run(Accessibility completed) and pull_request_review(submitted, dismissed, edited)", () => {
-  assert.deepEqual(Object.keys(workflow.on).sort(), ["pull_request_review", "workflow_run"]);
+test("A11Y-3.3: triggers on workflow_run(Accessibility completed), pull_request_review(submitted, dismissed, edited), and schedule (issue #382)", () => {
+  assert.deepEqual(Object.keys(workflow.on).sort(), ["pull_request_review", "schedule", "workflow_run"]);
   assert.deepEqual(workflow.on.workflow_run, { workflows: ["Accessibility"], types: ["completed"] });
   assert.deepEqual(workflow.on.pull_request_review, { types: ["submitted", "dismissed", "edited"] });
+  assert.equal(workflow.on.schedule.length, 1);
+  assert.match(workflow.on.schedule[0].cron, /^[\d*,/ -]+$/);
 
   const accessibility = parseWorkflowYaml(fs.readFileSync(ACCESSIBILITY_WORKFLOW_PATH, "utf8"));
   assert.equal(accessibility.name, "Accessibility", "workflow_run must name the real Accessibility workflow");
@@ -363,6 +365,99 @@ test("A11Y-7.3: every run independently re-fetches the PR head SHA instead of tr
   assert.equal(closed.status, 0, closed.stderr);
   assert.equal(closed.outputs.skip, "true");
   assert.equal(closed.outputs.head_sha, undefined);
+});
+
+test("Issue #382: scheduled sweep fans out over open PRs and reuses the fail-closed pipeline", () => {
+  const reporter = workflow.jobs.reporter;
+  assert.deepEqual(reporter.needs, ["discover"], "reporter must wait for the sweep listing");
+  assert.equal(reporter.strategy["fail-fast"], false, "one PR must not cancel the rest of the sweep");
+  assert.equal(reporter.strategy.matrix.pr, "${{ fromJSON(needs.discover.outputs.prs) }}");
+  assert.match(String(reporter.if), /github\.event_name == 'schedule'/);
+
+  const discover = workflow.jobs.discover;
+  assert.equal(discover.outputs.prs, "${{ steps.list.outputs.prs }}");
+  assert.deepEqual(discover.permissions, { "pull-requests": "read" });
+  const list = stepById("list");
+  assert.equal(list.env.SCHEDULE_PR_NUMBER, undefined, "discover takes no matrix input");
+  assert.equal(list.env.EVENT_NAME, "${{ github.event_name }}");
+  assert.equal(list.env.DEFAULT_BRANCH, "${{ github.event.repository.default_branch }}");
+  assert.match(list.run, /-f "base=\$\{DEFAULT_BRANCH\}"/, "sweep lists only PRs targeting the default branch");
+
+  const resolve = stepById("pr");
+  assert.equal(resolve.env.SCHEDULE_PR_NUMBER, "${{ matrix.pr }}", "schedule candidate arrives via matrix env, never a run: expression");
+  assert.match(resolve.run, /pr="\$SCHEDULE_PR_NUMBER"/);
+});
+
+test("Issue #382: discover emits a sentinel on event runs and the live PR list on schedule", () => {
+  const list = stepById("list");
+  const baseEnv = { EVENT_NAME: "pull_request_review", DEFAULT_BRANCH: "main", REPO: "KyPython/ai-governance" };
+
+  const eventRun = runStep(list, { env: baseEnv, job: "discover" });
+  assert.equal(eventRun.status, 0, eventRun.stderr);
+  assert.equal(eventRun.outputs.prs, "[0]", "event runs resolve the PR from the event, not the sweep");
+  assert.equal(eventRun.ghCalls.length, 0, "no API call is needed off-schedule");
+
+  const sweep = runStep(list, {
+    env: { ...baseEnv, EVENT_NAME: "schedule" },
+    job: "discover",
+    routes: [
+      [
+        "^api --paginate repos/KyPython/ai-governance/pulls",
+        [
+          { number: 7, state: "open" },
+          { number: 9, state: "closed" },
+          { number: "x", state: "open" },
+        ],
+      ],
+    ],
+  });
+  assert.equal(sweep.status, 0, sweep.stderr);
+  assert.equal(sweep.outputs.prs, "[7]", "only live open PR numbers enter the matrix");
+
+  const broken = runStep(list, {
+    env: { ...baseEnv, EVENT_NAME: "schedule" },
+    job: "discover",
+    routes: [["^api --paginate repos/KyPython/ai-governance/pulls", "not json"]],
+  });
+  assert.notEqual(broken.status, 0, "an unreadable PR listing fails closed with no sweep");
+  assert.equal(broken.outputs.prs, undefined);
+});
+
+test("Issue #382: schedule resolution takes the matrix PR but still re-fetches the live head SHA", () => {
+  const resolve = stepById("pr");
+  const common = {
+    A11Y_CHECK_NAME: CHECK_NAME,
+    REPO: "KyPython/ai-governance",
+    DEFAULT_BRANCH: "main",
+    REVIEW_PR_NUMBER: "",
+    RUN_PR_NUMBER: "",
+    RUN_HEAD_OWNER: "",
+    RUN_HEAD_REPO: "",
+    RUN_HEAD_BRANCH: "",
+  };
+
+  const sweep = runStep(resolve, {
+    env: { ...common, EVENT_NAME: "schedule", SCHEDULE_PR_NUMBER: "7" },
+    routes: [["^api repos/KyPython/ai-governance/pulls/7$", prJson({ number: 7 })]],
+  });
+  assert.equal(sweep.status, 0, sweep.stderr);
+  assert.equal(sweep.outputs.skip, "false");
+  assert.equal(sweep.outputs.number, "7");
+  assert.equal(sweep.outputs.head_sha, NEW_HEAD, "head_sha comes from the live PR, not the schedule payload");
+
+  const sentinel = runStep(resolve, {
+    env: { ...common, EVENT_NAME: "schedule", SCHEDULE_PR_NUMBER: "0" },
+    routes: [],
+  });
+  assert.equal(sentinel.status, 0, sentinel.stderr);
+  assert.equal(sentinel.outputs.skip, "true", "the event-run sentinel never evaluates as a PR");
+
+  const closed = runStep(resolve, {
+    env: { ...common, EVENT_NAME: "schedule", SCHEDULE_PR_NUMBER: "7" },
+    routes: [["^api repos/KyPython/ai-governance/pulls/7$", prJson({ number: 7, state: "closed" })]],
+  });
+  assert.equal(closed.status, 0, closed.stderr);
+  assert.equal(closed.outputs.skip, "true", "a PR that closed since discovery is not evaluated");
 });
 
 /** Run the completion step for a given evaluate-step outcome and return the PATCHed payload. */

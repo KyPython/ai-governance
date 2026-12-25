@@ -370,6 +370,37 @@ describe("Task 33: manual-check evidence evaluation", { skip: !HAVE_TOOLS && "re
     assert.match(evaluate(evalArgs(dir, headSha, { reviews: replayed }), NOW).reason, /head_sha mismatch/);
   });
 
+  it("(2c) expiry-triggered reevaluation: success reverts past expires_at with no new commit; non-expired approvals are unaffected", (t) => {
+    const dir = tempDir(t);
+    const keysDir = tempDir(t);
+    const { privatePath, publicOpenSsh } = makeThrowawayKey(keysDir, "t2c");
+    const { headSha } = makeEvidenceRepo(dir, {
+      baseA11y: A11Y_UI_TRUE,
+      headFiles: { "site/app.js": "ui();\n" },
+      baseFiles: signerBaseFiles(publicOpenSsh),
+    });
+    const ctx = { ...CTX, headSha, nowMs: NOW };
+    const record = makeRecord(ctx, { nonce: "test-nonce-2c01" });
+    const { armor } = signRecord(keysDir, privatePath, record);
+    const reviews = [approvalReview(headSha, reviewBodyWithProof(record, armor))];
+    const args = evalArgs(dir, headSha, { reviews });
+    const fresh = evaluate(args, NOW);
+    assert.equal(fresh.ok, true);
+    assert.equal(fresh.conclusion, "success");
+
+    // Issue #382: the same head SHA and reviews, re-evaluated after expires_at
+    // with no new commit, must revert to blocking.
+    const pastExpiry = evaluate(args, NOW + 3_600_000 + 60_000);
+    assert.equal(pastExpiry.ok, false);
+    assert.match(pastExpiry.reason, /expired/);
+    assert.equal(pastExpiry.conclusion, "action_required");
+
+    // Before expiry the same approval still verifies (no false revert).
+    const beforeExpiry = evaluate(args, NOW + 1_800_000);
+    assert.equal(beforeExpiry.ok, true);
+    assert.equal(beforeExpiry.conclusion, "success");
+  });
+
   it("(2b) revoked keys cannot verify even with a valid signature", (t) => {
     const dir = tempDir(t);
     const keysDir = tempDir(t);
