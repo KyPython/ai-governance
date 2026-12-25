@@ -230,15 +230,26 @@ function parsePositiveInteger(raw) {
  * @returns {boolean}
  */
 function isEmptyHtmlShell(html) {
-  const visible = html
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, "")
-    .replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi, "")
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
-    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, "")
-    .replace(/<[^>]+>/g, "")
-    .trim();
+  const replaceUntilStable = (input, pattern, replacement) => {
+    let current = input;
+    while (true) {
+      const next = current.replace(pattern, replacement);
+      if (next === current) {
+        return next;
+      }
+      current = next;
+    }
+  };
+
+  let visible = html;
+  visible = replaceUntilStable(visible, /<!--[\s\S]*?-->/g, "");
+  visible = replaceUntilStable(visible, /<head\b[^>]*>[\s\S]*?<\/head>/gi, "");
+  visible = replaceUntilStable(visible, /<title\b[^>]*>[\s\S]*?<\/title>/gi, "");
+  visible = replaceUntilStable(visible, /<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+  visible = replaceUntilStable(visible, /<style\b[^>]*>[\s\S]*?<\/style>/gi, "");
+  visible = replaceUntilStable(visible, /<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, "");
+  visible = replaceUntilStable(visible, /<[^>]+>/g, "");
+  visible = visible.trim();
   return visible.length === 0;
 }
 
