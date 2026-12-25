@@ -48,6 +48,18 @@ function sh(cwd, ...args) {
   return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", env: GIT_ENV }).trim();
 }
 
+/**
+ * Runtime-generated OpenSSH ed25519 public-key body (no key material committed).
+ * @returns {string}
+ */
+function makeKeyBody() {
+  const { publicKey } = crypto.generateKeyPairSync("ed25519");
+  const raw = publicKey.export({ format: "der", type: "spki" }).subarray(-32);
+  const framed = (/** @type {Buffer} */ b) =>
+    Buffer.concat([Buffer.from([0, 0, 0, b.length]), b]);
+  return Buffer.concat([framed(Buffer.from("ssh-ed25519")), framed(raw)]).toString("base64");
+}
+
 /** Generate a throwaway ed25519 keypair (OSA-6.4); returns { privatePath, publicOpenSsh }. */
 function makeThrowawayKey(dir, name) {
   const privatePath = path.join(dir, name);
@@ -243,14 +255,14 @@ describe("Task 32 internals: canonicalization, signers, armor", () => {
   });
 
   it("rejects keys without the pinned namespace (OSA-2.2)", () => {
-    const noNs = "KyPython ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMkvZ9TUgKc0R1K7kT4vQlqGqk7J4i5vK8x2d9s5f1a2b3 test";
+    const noNs = `KyPython ssh-ed25519 ${makeKeyBody()} test`;
     const { eligible, ineligible } = parseAllowedSigners(`${noNs}\nnot-a-key\n`);
     assert.equal(eligible.length, 0);
     assert.equal(ineligible, 2);
   });
 
   it("rejects namespaced keys not enrolled for the owner (OSA-3.2)", () => {
-    const body = "AAAAC3NzaC1lZDI1NTE5AAAAIO4p4fqpw6uN/FBNOwU5dhs7oFLyACpMCk/szr95AaT+";
+    const body = makeKeyBody();
     const other = `someone-else namespaces="ai-governance-a11y-review@v1" ssh-ed25519 ${body} x`;
     const res = parseAllowedSigners(`${other}\n* namespaces="ai-governance-a11y-review@v1" ssh-ed25519 ${body} y\n`);
     assert.equal(res.eligible.length, 1);
@@ -259,7 +271,7 @@ describe("Task 32 internals: canonicalization, signers, armor", () => {
   });
 
   it("splits revocations into revoked keys and revoked nonces (OSA-5.1)", () => {
-    const keyB64 = "AAAAC3NzaC1lZDI1NTE5AAAAIOMkvZ9TUgKc0R1K7kT4vQlqGqk7J4i5vK8x2d9s5f1a2b3";
+    const keyB64 = makeKeyBody();
     const { keys, nonces } = parseRevocations(`${keyB64}\ntest-nonce-001\n# comment\nnot a key line here\n`);
     assert.ok(keys.has(keyB64));
     assert.ok(nonces.has("test-nonce-001"));
