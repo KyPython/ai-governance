@@ -9,18 +9,62 @@ on:
     types: [completed]
   pull_request_review:
     types: [submitted, dismissed, edited]
+  schedule:
+    # Issue #382: approvals carry expires_at, but no PR event fires when it passes.
+    # This sweep re-resolves every open PR's live head SHA and re-runs the same
+    # fail-closed evaluation, so an expired approval reverts to blocking with no
+    # new commit. Thirty minutes bounds post-expiry staleness without per-PR cost.
+    - cron: "*/30 * * * *"
 
 permissions:
   contents: read
 
 jobs:
+  # Expiry sweep fan-out (issue #382). On `schedule`, lists open PRs targeting the
+  # default branch; on event runs emits a single `0` sentinel so the reporter
+  # resolves the PR from the event exactly as before. Read-only PR listing only.
+  discover:
+    name: discover open PRs (expiry sweep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      prs: ${{ steps.list.outputs.prs }}
+    steps:
+      - name: List open PRs targeting the default branch
+        id: list
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "prs=[0]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          prs="$(gh api --paginate "repos/${REPO}/pulls" -f state=open -f "base=${DEFAULT_BRANCH}" \
+            | jq -s -c '[add | .[] | select(.state == "open" and (.number | type == "number")) | .number] | map(select(. > 0 and floor == .))')"
+          if ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$prs"; then
+            echo "::error::could not list open pull requests for the expiry sweep; failing closed with no sweep" >&2
+            exit 1
+          fi
+          echo "prs=${prs}" >> "$GITHUB_OUTPUT"
+
   # The job must not be named `a11y-human-review`: on pull_request_review its own check run
   # lands on the PR head and would shadow the posted Check Run context.
   reporter:
     name: human-review reporter
+    needs: [discover]
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.discover.outputs.prs) }}
     if: >-
       github.event_name == 'pull_request_review' ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request')
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
+      github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -42,6 +86,7 @@ jobs:
           RUN_HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
           RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          SCHEDULE_PR_NUMBER: ${{ matrix.pr }}
         run: |
           set -euo pipefail
           skip() {
@@ -49,7 +94,13 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           }
-          if [ "$EVENT_NAME" = "pull_request_review" ]; then
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            # Issue #382 sweep: the candidate comes from the discover matrix (a
+            # live PR number), never from the schedule payload. The head SHA is
+            # still re-fetched from the live PR below, and the fetch step fails
+            # closed on any mismatch, so a stale or retargeted PR cannot verify.
+            pr="$SCHEDULE_PR_NUMBER"
+          elif [ "$EVENT_NAME" = "pull_request_review" ]; then
             pr="$REVIEW_PR_NUMBER"
           else
             pr="$RUN_PR_NUMBER"
