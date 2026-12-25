@@ -25,7 +25,7 @@ permissions:
 env:
   # sha256sum format ("<digest>  <path relative to the gate checkout>"). Update together with the scripts.
   GATE_SCRIPT_SHA256: |
-    d58e6a73203cdfdeffe7ed2b5198aaf20d4670ce75ef55acbedc2dc219bf08d1  scripts/accessibility/classify.js
+    69969a19d03edbb7331013c45b395b9e190c96f105e7c7c73262d4c3c0a42647  scripts/accessibility/classify.js
     baa5361bdd286de6b5357e5b927dd07b68dc799d0ba6dd1e9cf18b9af03c3109  scripts/accessibility/url-validate.js
     909d8bb8e8f280e5fe992172943e426a41ccf9bbf8d1b89a9b8dab690e0468e3  scripts/accessibility/waivers.js
     6f6e9fece3a2279c8204344163c2e6cd74c8e97aeaff2036d6a092b3894d41ac  scripts/accessibility/capture.js
@@ -33,8 +33,8 @@ env:
     fdeb7e00dbbdb2f6fde53a68846ff12b8d894be9fa75290d9903b54daf3d4cc1  scripts/accessibility/summary.js
     dcac6fece7037d102db03fb7b1dbf347de05fafbd6126167d5461588453ef1dd  scripts/accessibility/evaluator.js
     87bcaf8cb200a93504bea850facf0a81e99b7bbe5f4498d6b2b6210577d28e50  scripts/accessibility/pin-integrity.js
-    22a839690f6193e1e6cd7faeef08d031bd9317f23dbbb926544b86c9639d5220  scripts/accessibility/package.json
-    14ca433a4fa6e87729aea4e54149fd61a8730e588fdd829ff6215b9c4cdd4cf1  scripts/accessibility/package-lock.json
+    8c8e87a5e94a44f6bb4f0dbe3369e7168882c7b9d09a71eff552c9953af4206e  scripts/accessibility/package.json
+    02e6ce1f138823ff913f1ab2241b5e063a97add3257dc96d7a6e75fed0875c24  scripts/accessibility/package-lock.json
     b962362ebe7560b534e834c2ede51186c2e3fceb94e12cc434a11180f22391f2  scripts/accessibility/.npmrc
     30b5f338c05e2021423c43041acca36285fc6571d708059f75f915dc87a0f437  scripts/accessibility/browser-pins.json
 
