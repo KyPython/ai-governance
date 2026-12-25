@@ -39,8 +39,11 @@ import unicodedata
 import unittest
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS_DIR = ROOT / ".github" / "workflows"
@@ -83,50 +86,204 @@ def _extract_policy_script(workflow_text: str) -> str:
     )
 
 
-def _strip_yaml_comments(text: str) -> str:
-    """Strip full-line and inline YAML comments for static workflow/config checks."""
-    cleaned_lines: list[str] = []
-    for raw_line in text.splitlines():
-        stripped = raw_line.lstrip()
-        if stripped.startswith("#"):
-            continue
-        # Remove inline comments preceded by whitespace.
-        line = re.sub(r"\s+#.*$", "", raw_line)
-        cleaned_lines.append(line)
-    return "\n".join(cleaned_lines)
+class _StrictYamlLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate mapping keys at every nesting level."""
+
+
+def _construct_strict_mapping(
+    loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False
+) -> dict[Any, Any]:
+    loader.flatten_mapping(node)
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ValueError(f"duplicate YAML mapping key: {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_StrictYamlLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_strict_mapping,
+)
+
+
+def _load_strict_yaml(text: str) -> Any:
+    """Parse YAML safely while rejecting duplicate mapping keys and syntax errors."""
+    try:
+        return yaml.load(text, Loader=_StrictYamlLoader)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"invalid YAML: {exc}") from exc
+
+
+def _extract_workflow_executable_text(workflow_text: str) -> str:
+    """Extract executable commands/references from a parsed workflow, preserving block scalars.
+
+    Unlike naive ``#`` line stripping, this parses the YAML structure first so
+    executable commands after ``#`` inside quoted strings in ``run: |`` blocks
+    (for example ``echo " # note"; gh pr merge "$PR_NUMBER"``) are preserved.
+    """
+    doc = _load_strict_yaml(workflow_text)
+    if not isinstance(doc, dict):
+        raise TypeError("workflow YAML root must be a mapping")
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        raise ValueError("workflow YAML requires a non-empty jobs mapping")
+
+    chunks: list[str] = []
+
+    def _collect_mapping_values(mapping_obj: Any) -> None:
+        if isinstance(mapping_obj, dict):
+            for k, v in mapping_obj.items():
+                chunks.append(str(k))
+                if isinstance(v, (dict, list)):
+                    _collect_mapping_values(v)
+                elif v is not None:
+                    chunks.append(str(v))
+        elif isinstance(mapping_obj, list):
+            for item in mapping_obj:
+                _collect_mapping_values(item)
+
+    _collect_mapping_values(doc.get("env"))
+
+    for job_def in jobs.values():
+        if not isinstance(job_def, dict):
+            raise TypeError("each workflow job must be a mapping")
+        if "uses" in job_def:
+            chunks.append(str(job_def["uses"]))
+        _collect_mapping_values(job_def.get("env"))
+        _collect_mapping_values(job_def.get("with"))
+        steps = job_def.get("steps")
+        if isinstance(steps, list):
+            for step in steps:
+                if not isinstance(step, dict):
+                    raise TypeError("each workflow step must be a mapping")
+                if "uses" in step:
+                    chunks.append(str(step["uses"]))
+                _collect_mapping_values(step.get("env"))
+                _collect_mapping_values(step.get("with"))
+                run_body = step.get("run")
+                if isinstance(run_body, str):
+                    for raw_line in run_body.splitlines():
+                        if raw_line.lstrip().startswith("#"):
+                            continue
+                        chunks.append(raw_line)
+    return "\n".join(chunks)
 
 
 def _parse_role_identities(roles_text: str, role_name: str) -> list[str]:
-    """Extract identities for a single named role from roles.yml using bounded indentation."""
-    in_roles = False
-    in_target_role = False
-    in_identities = False
-    identities: list[str] = []
+    """Validate roles.yml strictly (rejecting duplicate or non-block identities) and return role list."""
     for raw_line in roles_text.splitlines():
-        line = re.sub(r"\s+#.*$", "", raw_line).rstrip()
-        if not line.strip() or line.lstrip().startswith("#"):
+        stripped = raw_line.lstrip()
+        if not stripped or stripped.startswith("#"):
             continue
-        indent = len(line) - len(line.lstrip())
-        stripped = line.strip()
-        if indent == 0:
-            in_roles = stripped == "roles:"
-            in_target_role = False
-            in_identities = False
+        # governance.yml parse_roles requires block `- item` lists under `identities:`.
+        if re.match(r"^\s+identities:\s*[^\s#]", raw_line):
+            raise ValueError("roles.yml identities must use block sequence syntax, not inline values")
+
+    doc = _load_strict_yaml(roles_text)
+    if not isinstance(doc, dict):
+        raise TypeError("roles.yml root must be a mapping")
+    roles_map = doc.get("roles")
+    if not isinstance(roles_map, dict):
+        raise TypeError("roles.yml requires a top-level roles mapping")
+    role_data = roles_map.get(role_name)
+    if not isinstance(role_data, dict):
+        raise TypeError(f"roles.yml missing mapping for role {role_name!r}")
+    raw_identities = role_data.get("identities")
+    if not isinstance(raw_identities, list) or not raw_identities:
+        raise ValueError(f"roles.{role_name}.identities must be a non-empty list")
+    cleaned: list[str] = []
+    for item in raw_identities:
+        if not _is_clean_str(item) or _WILDCARD_RE.search(item):
+            raise ValueError(f"invalid or wildcard identity in roles.{role_name}: {item!r}")
+        cleaned.append(item)
+    return cleaned
+
+
+_DELEGATION_REQUIRED_FIELDS = (
+    "identity",
+    "repository",
+    "issue",
+    "spec_folders",
+    "issued",
+    "expires",
+    "revoked",
+)
+_DELEGATION_MAX_DAYS = 30
+_REPO_NAME_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
+
+
+def _parse_and_validate_delegations(text: str) -> dict[str, dict[str, Any]]:
+    """Parse and validate delegations.yml structure and SAD-2 record invariants."""
+    for raw_line in text.splitlines():
+        stripped = raw_line.lstrip()
+        if not stripped or stripped.startswith("#"):
             continue
-        if not in_roles:
-            continue
-        if indent == 2 and stripped.endswith(":"):
-            in_target_role = stripped[:-1] == role_name
-            in_identities = False
-            continue
-        if not in_target_role:
-            continue
-        if indent == 4 and stripped.endswith(":"):
-            in_identities = stripped[:-1] == "identities"
-            continue
-        if in_identities and indent >= 6 and stripped.startswith("- "):
-            identities.append(stripped[2:].strip())
-    return identities
+        if stripped.startswith("delegations:"):
+            tail = re.sub(r"\s+#.*$", "", stripped[len("delegations:") :]).strip()
+            if tail not in ("", "{}"):
+                raise ValueError("delegations must be `{}` or a block mapping of record IDs")
+
+    doc = _load_strict_yaml(text)
+    if not isinstance(doc, dict):
+        raise TypeError("delegations.yml root must be a mapping")
+    if set(doc.keys()) != {"version", "delegations"}:
+        raise ValueError("delegations.yml must contain exact top-level keys version and delegations")
+    if type(doc["version"]) is not int or doc["version"] != 1:
+        raise ValueError("delegations.yml version must be integer 1")
+    recs = doc["delegations"]
+    if not isinstance(recs, dict):
+        raise TypeError("delegations must be a mapping")
+    if not recs:
+        return {}
+
+    validated: dict[str, dict[str, Any]] = {}
+    for rid, rec in recs.items():
+        if not _is_clean_str(rid) or _WILDCARD_RE.search(rid):
+            raise ValueError(f"invalid delegation record id: {rid!r}")
+        if not isinstance(rec, dict) or set(rec.keys()) != set(_DELEGATION_REQUIRED_FIELDS):
+            raise ValueError(f"delegation record {rid!r} must match exact SAD-2 fields")
+        ident = rec["identity"]
+        if not _is_clean_str(ident) or re.search(r"[*?\[\]]", ident.replace("[bot]", "")):
+            raise ValueError(f"delegation record {rid!r} has invalid identity: {ident!r}")
+        repo_val = rec["repository"]
+        if not _is_clean_str(repo_val) or not _REPO_NAME_RE.fullmatch(repo_val):
+            raise ValueError(f"delegation record {rid!r} has invalid repository: {repo_val!r}")
+        issue_val = rec["issue"]
+        if type(issue_val) is not int or issue_val <= 0:
+            raise ValueError(f"delegation record {rid!r} issue must be a positive integer")
+        folders = rec["spec_folders"]
+        if (
+            not isinstance(folders, list)
+            or not folders
+            or any(not _is_clean_str(f) or _WILDCARD_RE.search(f) for f in folders)
+        ):
+            raise ValueError(f"delegation record {rid!r} spec_folders must be exact non-empty paths")
+        if type(rec["revoked"]) is not bool:
+            raise ValueError(f"delegation record {rid!r} revoked must be a boolean")
+
+        def _parse_iso_dt(raw_dt: Any, field_name: str) -> datetime:
+            if isinstance(raw_dt, datetime):
+                dt_obj = raw_dt
+            elif _is_clean_str(raw_dt):
+                try:
+                    dt_obj = datetime.fromisoformat(raw_dt)
+                except ValueError as exc:
+                    raise ValueError(f"{field_name} is not valid ISO-8601") from exc
+            else:
+                raise ValueError(f"{field_name} must be an ISO-8601 timestamp")
+            if dt_obj.tzinfo is None:
+                raise ValueError(f"{field_name} requires an explicit timezone")
+            return dt_obj
+
+        issued_dt = _parse_iso_dt(rec["issued"], "issued")
+        expires_dt = _parse_iso_dt(rec["expires"], "expires")
+        if expires_dt <= issued_dt or expires_dt - issued_dt > timedelta(days=_DELEGATION_MAX_DAYS):
+            raise ValueError(f"delegation record {rid!r} has out-of-bounds lifetime")
+        validated[rid] = rec
+    return validated
 
 
 def _is_clean_str(value: Any) -> bool:
@@ -185,14 +342,63 @@ def _has_symlink_ancestor(repo_root: Path, target: Path) -> bool:
     return not resolved_target.is_relative_to(resolved_root)
 
 
-def _has_non_comment_yaml_content(path: Path) -> bool:
+def _classify_handoff_workflow(path: Path) -> str | None:
+    """Validate canonical spec-handoff.yml structure.
+
+    Returns ``None`` when valid, ``"MISSING_HANDOFF_WORKFLOW"`` when empty or
+    comment-only, and ``"INVALID_HANDOFF_WORKFLOW"`` when document-only (``---``),
+    malformed YAML (e.g. ``jobs: [``), or missing triggers/executable jobs.
+    """
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
-        return False
-    return any(
-        line.strip() and not line.lstrip().startswith("#") for line in text.splitlines()
-    )
+        return "UNREADABLE_WORKFLOW_FILE"
+    non_comment = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if not non_comment:
+        return "MISSING_HANDOFF_WORKFLOW"
+    try:
+        doc = _load_strict_yaml(text)
+    except ValueError:
+        return "INVALID_HANDOFF_WORKFLOW"
+    if not isinstance(doc, dict):
+        return "INVALID_HANDOFF_WORKFLOW"
+
+    # YAML 1.1 parses bare `on:` as boolean True unless quoted.
+    trigger = doc.get("on", doc.get(True))
+    if trigger is None or (isinstance(trigger, (str, list, dict)) and not trigger):
+        return "INVALID_HANDOFF_WORKFLOW"
+    if not isinstance(trigger, (str, list, dict)):
+        return "INVALID_HANDOFF_WORKFLOW"
+
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        return "INVALID_HANDOFF_WORKFLOW"
+    for job_id, job_def in jobs.items():
+        if not _is_clean_str(job_id) or not isinstance(job_def, dict):
+            return "INVALID_HANDOFF_WORKFLOW"
+        reusable = job_def.get("uses")
+        if reusable is not None:
+            if not _is_clean_str(reusable):
+                return "INVALID_HANDOFF_WORKFLOW"
+            continue
+        runs_on = job_def.get("runs-on")
+        steps = job_def.get("steps")
+        if not (_is_clean_str(runs_on) or (isinstance(runs_on, list) and runs_on)):
+            return "INVALID_HANDOFF_WORKFLOW"
+        if not isinstance(steps, list) or not steps:
+            return "INVALID_HANDOFF_WORKFLOW"
+        for step in steps:
+            if not isinstance(step, dict):
+                return "INVALID_HANDOFF_WORKFLOW"
+            has_run = isinstance(step.get("run"), str) and bool(step["run"].strip())
+            has_uses = _is_clean_str(step.get("uses"))
+            if not (has_run or has_uses):
+                return "INVALID_HANDOFF_WORKFLOW"
+    return None
 
 
 def _scan_workflows_for_duplicates(repo_root: Path) -> tuple[list[str], list[str]]:
@@ -361,14 +567,20 @@ def evaluate_handoff_boundary(
         return _hold("DUPLICATE_HANDOFF_WORKFLOW", duplicate_workflows=tuple(duplicates))
 
     workflow_path = repo_root / CANONICAL_HANDOFF_WORKFLOW_REL
-    if (
-        _has_symlink_ancestor(repo_root, workflow_path)
-        or not workflow_path.is_file()
-        or not _has_non_comment_yaml_content(workflow_path)
-    ):
+    if _has_symlink_ancestor(repo_root, workflow_path) or not workflow_path.is_file():
         return _hold(
             "MISSING_HANDOFF_WORKFLOW",
             missing_workflow=CANONICAL_HANDOFF_WORKFLOW_REL,
+        )
+    workflow_issue = _classify_handoff_workflow(workflow_path)
+    if workflow_issue is not None:
+        return _hold(
+            workflow_issue,
+            missing_workflow=(
+                CANONICAL_HANDOFF_WORKFLOW_REL
+                if workflow_issue == "MISSING_HANDOFF_WORKFLOW"
+                else None
+            ),
         )
 
     if route_status == "paused":
@@ -483,7 +695,18 @@ class TestEdrHandoffBoundary(unittest.TestCase):
         repo_root = Path(tmp.name)
         wf = repo_root / CANONICAL_HANDOFF_WORKFLOW_REL
         wf.parent.mkdir(parents=True, exist_ok=True)
-        wf.write_text("name: Spec Merge Handoff\non:\n  workflow_dispatch:\n", encoding="utf-8")
+        wf.write_text(
+            "name: Spec Merge Handoff\n"
+            "on:\n"
+            "  workflow_dispatch:\n"
+            "jobs:\n"
+            "  handoff:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - name: Placeholder step\n"
+            "        run: echo handoff-ready\n",
+            encoding="utf-8",
+        )
         return repo_root
 
     def _valid_handoff_kwargs(self, repo_root: Path) -> dict[str, Any]:
@@ -516,25 +739,64 @@ class TestEdrHandoffBoundary(unittest.TestCase):
 
     def test_EDR_08_1_green_spec_ci_without_human_merge_remains_hold(self) -> None:
         """EDR-08.1: Passing governance CI never merges a spec PR or unlocks implementation."""
-        # 1. Verify live governance.yml (ignoring YAML comments) has no merge/dispatch side effects.
+        # 1. Verify live governance.yml executable content (preserving YAML block scalars)
+        #    has no merge/auto-merge or handoff dispatch side effects.
         governance_text = GOVERNANCE_WORKFLOW_PATH.read_text(encoding="utf-8")
-        governance_code = _strip_yaml_comments(governance_text)
+        governance_exec = _extract_workflow_executable_text(governance_text)
         for label, pattern in _FORBIDDEN_GOVERNANCE_MERGE_PATTERNS:
             with self.subTest(forbidden_governance_pattern=label):
                 self.assertIsNone(
-                    pattern.search(governance_code),
+                    pattern.search(governance_exec),
                     f"governance.yml must not merge PRs ({label})",
                 )
         for label, pattern in _DUPLICATE_DISPATCHER_PATTERNS:
             with self.subTest(governance_no_dispatch=label):
                 self.assertIsNone(
-                    pattern.search(governance_code),
+                    pattern.search(governance_exec),
                     f"governance.yml must not dispatch handoff tasks ({label})",
                 )
 
-        # 2. Verify live roles.yml keeps approver strictly KyPython using bounded indentation parsing.
+        # Negative control: `#` inside a quoted shell string in `run: |` MUST NOT hide `gh pr merge`.
+        sneaky_workflow = (
+            "name: Sneaky\n"
+            "on: workflow_dispatch\n"
+            "jobs:\n"
+            "  sneaky:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: |\n"
+            '          echo " # note"; gh pr merge "$PR_NUMBER"\n'
+        )
+        sneaky_exec = _extract_workflow_executable_text(sneaky_workflow)
+        self.assertIsNotNone(
+            dict(_FORBIDDEN_GOVERNANCE_MERGE_PATTERNS)["gh_pr_merge"].search(sneaky_exec),
+            "Block-scalar extractor must preserve commands after quoted `#`",
+        )
+
+        # 2. Verify live roles.yml keeps approver strictly KyPython and rejects duplicate/flow keys.
         roles_text = ROLES_PATH.read_text(encoding="utf-8")
         self.assertEqual(_parse_role_identities(roles_text, "approver"), ["KyPython"])
+
+        for bad_roles_case, bad_roles_doc in (
+            (
+                "duplicate_flow_identities_after_block",
+                "version: 1\nroles:\n  approver:\n    identities:\n      - KyPython\n    identities: [other]\n",
+            ),
+            (
+                "inline_flow_identities",
+                "version: 1\nroles:\n  approver:\n    identities: [KyPython]\n",
+            ),
+            (
+                "duplicate_block_identities",
+                "version: 1\nroles:\n  approver:\n    identities:\n      - KyPython\n    identities:\n      - other\n",
+            ),
+            (
+                "wildcard_approver",
+                "version: 1\nroles:\n  approver:\n    identities:\n      - '*'\n",
+            ),
+        ):
+            with self.subTest(bad_roles=bad_roles_case), self.assertRaises((ValueError, TypeError)):
+                _parse_role_identities(bad_roles_doc, "approver")
 
         # 3. Run the REAL governance.yml policy script on a throwaway git repo:
         #    green spec-only PR CI does NOT merge to main; a premature code PR fails
@@ -777,11 +1039,31 @@ class TestEdrHandoffBoundary(unittest.TestCase):
                 with self.subTest(spec=rel_path, token=token):
                     self.assertIn(token, text)
 
-        # Verify delegations.yml on main parses cleanly with no wildcard entries (inline comments stripped).
-        delegations_text = _strip_yaml_comments(DELEGATIONS_PATH.read_text(encoding="utf-8"))
-        self.assertIn("version: 1", delegations_text)
-        self.assertNotIn("*", delegations_text)
-        self.assertNotIn("?", delegations_text)
+        # Verify delegations.yml on main parses and validates structurally (SAD-2), and malformed docs fail.
+        parsed_delegations = _parse_and_validate_delegations(
+            DELEGATIONS_PATH.read_text(encoding="utf-8")
+        )
+        self.assertIsInstance(parsed_delegations, dict)
+
+        for bad_deleg_case, bad_deleg_doc in (
+            ("unclosed_flow_seq", "version: 1\ndelegations: [\n"),
+            ("wrong_version", "version: 2\ndelegations: {}\n"),
+            ("duplicate_delegations_key", "version: 1\ndelegations: {}\ndelegations: {}\n"),
+            (
+                "wildcard_identity_record",
+                (
+                    "version: 1\ndelegations:\n  d1:\n    identity: '*'\n"
+                    "    repository: KyPython/ai-governance\n"
+                    "    issue: 225\n    spec_folders:\n      - specs/edr\n"
+                    "    issued: 2026-12-21T00:00:00Z\n"
+                    "    expires: 2026-12-25T00:00:00Z\n    revoked: false\n"
+                ),
+            ),
+        ):
+            with self.subTest(bad_delegations=bad_deleg_case), self.assertRaises(
+                (ValueError, TypeError)
+            ):
+                _parse_and_validate_delegations(bad_deleg_doc)
 
         edr_tasks = (
             ROOT / "specs" / "engineering-decision-retention" / "tasks.md"
@@ -973,11 +1255,15 @@ class TestEdrHandoffBoundary(unittest.TestCase):
             self.assertFalse(live_blocked.substitute_dispatcher_created)
             self.assertEqual(live_blocked.spend_usd, 0)
 
-        # 2. Missing, empty, comment-only, and symlinked spec-handoff.yml all fail closed with HOLD.
+        # 2. Missing, empty, comment-only, document-only, malformed, jobless, and symlinked
+        #    spec-handoff.yml all fail closed with HOLD.
         for wf_case, setup_kind, expected_reason in (
             ("missing_workflow", "missing", "MISSING_HANDOFF_WORKFLOW"),
             ("empty_0_byte_workflow", "empty", "MISSING_HANDOFF_WORKFLOW"),
             ("comment_only_workflow", "comment_only", "MISSING_HANDOFF_WORKFLOW"),
+            ("document_marker_only_workflow", "doc_only", "INVALID_HANDOFF_WORKFLOW"),
+            ("malformed_yaml_workflow", "malformed_yaml", "INVALID_HANDOFF_WORKFLOW"),
+            ("missing_jobs_section_workflow", "no_jobs", "INVALID_HANDOFF_WORKFLOW"),
             ("symlink_workflow_file", "symlink_file", "UNREADABLE_WORKFLOW_FILE"),
             ("symlink_workflows_dir", "symlink_dir", "UNREADABLE_WORKFLOW_FILE"),
             ("non_utf8_workflow_file", "non_utf8", "UNREADABLE_WORKFLOW_FILE"),
@@ -1001,6 +1287,14 @@ class TestEdrHandoffBoundary(unittest.TestCase):
                         (wf_dir / "spec-handoff.yml").write_text("", encoding="utf-8")
                     elif setup_kind == "comment_only":
                         (wf_dir / "spec-handoff.yml").write_text("   # placeholder\n\n", encoding="utf-8")
+                    elif setup_kind == "doc_only":
+                        (wf_dir / "spec-handoff.yml").write_text("---\n", encoding="utf-8")
+                    elif setup_kind == "malformed_yaml":
+                        (wf_dir / "spec-handoff.yml").write_text("jobs: [\n", encoding="utf-8")
+                    elif setup_kind == "no_jobs":
+                        (wf_dir / "spec-handoff.yml").write_text(
+                            "name: No Jobs\non:\n  workflow_dispatch:\n", encoding="utf-8"
+                        )
                     elif setup_kind == "symlink_file":
                         (wf_dir / "spec-handoff.yml").symlink_to(outside)
                     elif setup_kind == "non_utf8":
