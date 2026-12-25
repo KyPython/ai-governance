@@ -23,6 +23,7 @@ import {
   evaluate,
   extractProofBlocks,
   parseAllowedSigners,
+  parseRevocations,
   parseSshSignature,
   runCli,
   validateRecord,
@@ -227,6 +228,13 @@ describe("Task 31: UI-change path filter (confirmed U-2 pattern)", () => {
     assert.equal(uiChanging, true);
     assert.deepEqual(matched, ["a.js"]);
   });
+
+  it("matches across newlines and normalizes mixed-case serving prefixes", () => {
+    const { matched } = filterChangedFiles(["site/a\nb/app.html"]);
+    assert.deepEqual(matched, ["site/a\nb/app.html"]);
+    const { uiChanging } = filterChangedFiles(["Public/logo.png"], { servingPaths: ["Public/"] });
+    assert.equal(uiChanging, true);
+  });
 });
 
 describe("Task 32 internals: canonicalization, signers, armor", () => {
@@ -239,6 +247,23 @@ describe("Task 32 internals: canonicalization, signers, armor", () => {
     const { eligible, ineligible } = parseAllowedSigners(`${noNs}\nnot-a-key\n`);
     assert.equal(eligible.length, 0);
     assert.equal(ineligible, 2);
+  });
+
+  it("rejects namespaced keys not enrolled for the owner (OSA-3.2)", () => {
+    const body = "AAAAC3NzaC1lZDI1NTE5AAAAIO4p4fqpw6uN/FBNOwU5dhs7oFLyACpMCk/szr95AaT+";
+    const other = `someone-else namespaces="ai-governance-a11y-review@v1" ssh-ed25519 ${body} x`;
+    const res = parseAllowedSigners(`${other}\n* namespaces="ai-governance-a11y-review@v1" ssh-ed25519 ${body} y\n`);
+    assert.equal(res.eligible.length, 1);
+    assert.equal(res.eligible[0].principals, "*");
+    assert.equal(res.ineligible, 1);
+  });
+
+  it("splits revocations into revoked keys and revoked nonces (OSA-5.1)", () => {
+    const keyB64 = "AAAAC3NzaC1lZDI1NTE5AAAAIOMkvZ9TUgKc0R1K7kT4vQlqGqk7J4i5vK8x2d9s5f1a2b3";
+    const { keys, nonces } = parseRevocations(`${keyB64}\ntest-nonce-001\n# comment\nnot a key line here\n`);
+    assert.ok(keys.has(keyB64));
+    assert.ok(nonces.has("test-nonce-001"));
+    assert.equal(nonces.size, 1);
   });
 
   it("rejects malformed armor and tampered messages", () => {
@@ -521,6 +546,103 @@ describe("Task 33: manual-check evidence evaluation", { skip: !HAVE_TOOLS && "re
     const second = evaluate(evalArgs(dir, headSha), NOW);
     assert.deepEqual({ ...second, checkRun: undefined }, { ...first, checkRun: undefined });
     assert.equal(second.ok, true);
+  });
+
+  it("(11) base-only UI landings never turn a docs-only PR UI-changing", (t) => {
+    const dir = tempDir(t);
+    sh(dir, "init", "-q");
+    fs.writeFileSync(path.join(dir, ".a11y.yml"), A11Y_UI_FALSE);
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "base-code");
+    const base1 = sh(dir, "rev-parse", "HEAD");
+    fs.mkdirSync(path.join(dir, "site"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "site", "other.js"), "other();\n");
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "base-lands-ui");
+    const base2 = sh(dir, "rev-parse", "HEAD");
+    sh(dir, "checkout", "-q", base1);
+    fs.mkdirSync(path.join(dir, "docs"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "docs", "notes.md"), "notes\n");
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "pr-docs-only");
+    const headSha = sh(dir, "rev-parse", "HEAD");
+    sh(dir, "update-ref", "refs/remotes/origin/main", base2);
+    sh(dir, "update-ref", "refs/remotes/pr/head", headSha);
+    const res = evaluate(evalArgs(dir, headSha), NOW);
+    assert.equal(res.ok, true, res.reason);
+    assert.match(res.checkRun.output.title, /N\/A/);
+  });
+
+  it("(12) revoked nonces and non-owner keys block even with valid signatures", (t) => {
+    const dir = tempDir(t);
+    const keysDir = tempDir(t);
+    const { privatePath, publicOpenSsh } = makeThrowawayKey(keysDir, "t12");
+    const { headSha } = makeEvidenceRepo(dir, {
+      baseA11y: A11Y_UI_TRUE,
+      headFiles: { "site/a.html": "a\n" },
+      baseFiles: signerBaseFiles(publicOpenSsh, "test-nonce-001\n"),
+    });
+    const ctx = { ...CTX, headSha, nowMs: NOW };
+    const record = makeRecord(ctx);
+    const { armor } = signRecord(keysDir, privatePath, record);
+    const reviews = [approvalReview(headSha, reviewBodyWithProof(record, armor))];
+    const nonceRevoked = evaluate(evalArgs(dir, headSha, { reviews }), NOW);
+    assert.equal(nonceRevoked.ok, false);
+    assert.equal(nonceRevoked.reason, "decision nonce revoked");
+
+    const dir2 = tempDir(t);
+    const { publicOpenSsh: pub2 } = makeThrowawayKey(keysDir, "t12b");
+    const [, b64] = pub2.split(/\s+/);
+    const { headSha: head2 } = makeEvidenceRepo(dir2, {
+      baseA11y: A11Y_UI_TRUE,
+      headFiles: { "site/a.html": "a\n" },
+      baseFiles: {
+        ".a11y-allowed-signers": `someone-else namespaces="${HUMAN_REVIEW_NAMESPACE}" ssh-ed25519 ${b64} other\n`,
+        ".a11y-revocations": "",
+      },
+    });
+    const foreign = evaluate(evalArgs(dir2, head2), NOW);
+    assert.equal(foreign.ok, false);
+    assert.equal(foreign.reason, "UNVERIFIABLE_APPROVER");
+  });
+
+  it("(13) form (b) verifies binary evidence by stored bytes", (t) => {
+    const dir = tempDir(t);
+    const keysDir = tempDir(t);
+    const { privatePath, publicOpenSsh } = makeThrowawayKey(keysDir, "t13");
+    sh(dir, "init", "-q");
+    fs.writeFileSync(path.join(dir, ".a11y.yml"), A11Y_UI_TRUE);
+    fs.writeFileSync(path.join(dir, ".a11y-allowed-signers"), `${signersLine(publicOpenSsh)}\n`);
+    fs.writeFileSync(path.join(dir, ".a11y-revocations"), "");
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "base-code");
+    const base1 = sh(dir, "rev-parse", "HEAD");
+    fs.mkdirSync(path.join(dir, "site"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "site", "a.html"), "a\n");
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "pr-head-with-ui");
+    const headSha = sh(dir, "rev-parse", "HEAD");
+    const ctx = { ...CTX, headSha, nowMs: NOW };
+    const evidence = Buffer.concat([Buffer.from("bin\0ary-", "utf8"), Buffer.from([0xff, 0xfe]), Buffer.from("-end", "utf8")]);
+    const evidenceDigest = crypto.createHash("sha256").update(evidence).digest("hex");
+    const record = { ...makeRecord(ctx, { nonce: "test-nonce-b13" }), evidence_digest: evidenceDigest };
+    const canonical = canonicalizeRecord(record);
+    const msgFile = path.join(keysDir, "form-b-bin.json");
+    fs.writeFileSync(msgFile, canonical);
+    const armor = sshSign(privatePath, msgFile);
+    sh(dir, "checkout", "-q", base1);
+    const proofDir = path.join(dir, ".a11y-proof", String(CTX.pr), headSha);
+    fs.mkdirSync(proofDir, { recursive: true });
+    fs.writeFileSync(path.join(proofDir, "record.json"), canonical);
+    fs.writeFileSync(path.join(proofDir, "record.sig"), armor);
+    fs.writeFileSync(path.join(proofDir, "evidence.bin"), evidence);
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "proof-on-base");
+    const baseSha = sh(dir, "rev-parse", "HEAD");
+    sh(dir, "update-ref", "refs/remotes/origin/main", baseSha);
+    sh(dir, "update-ref", "refs/remotes/pr/head", headSha);
+    const res = evaluate(evalArgs(dir, headSha), NOW);
+    assert.equal(res.ok, true, res.reason);
   });
 
   it("CLI writes outputs and exits 2 on unusable inputs", (t) => {

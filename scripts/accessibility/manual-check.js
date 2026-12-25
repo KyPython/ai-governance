@@ -18,6 +18,7 @@ import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { classifyConfigChange } from "./classify.js";
 import { filterChangedFiles } from "./ui-change-filter.js";
@@ -93,6 +94,7 @@ export function parseCliArgs(argv) {
 
 /**
  * Run git in the evidence repo. Throws on failure (fail closed by caller).
+ * Large outputs are allowed: a padded config must never become "absent".
  * @param {string} repoDir
  * @param {string[]} args
  * @returns {string}
@@ -102,7 +104,23 @@ export function runEvidenceGit(repoDir, args) {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     timeout: 30000,
+    maxBuffer: 64 * 1024 * 1024,
   }).trim();
+}
+
+/**
+ * Raw-byte variant for artifacts whose digest must cover stored bytes exactly
+ * (binary evidence must not pass through UTF-8 decoding or trimming).
+ * @param {string} repoDir
+ * @param {string[]} args
+ * @returns {Buffer}
+ */
+export function runEvidenceGitRaw(repoDir, args) {
+  return execFileSync("git", ["-C", repoDir, ...args], {
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 30000,
+    maxBuffer: 64 * 1024 * 1024,
+  });
 }
 
 /** SSH string framing helpers (PROTOCOL.sshsig / RFC 4251 §5). */
@@ -290,6 +308,16 @@ export function parseAllowedSigners(text) {
       ineligible += 1;
       continue;
     }
+    // OSA-3.2: the pinned file must contain an entry for the owner identity.
+    // A namespaced key enrolled for any other principal is not eligible here.
+    const ownerListed = String(principals)
+      .split(",")
+      .map((p) => p.trim().toLowerCase())
+      .some((p) => p === "*" || p === OWNER_LOGIN.toLowerCase());
+    if (!ownerListed) {
+      ineligible += 1;
+      continue;
+    }
     let blob;
     try {
       blob = Buffer.from(keyB64, "base64");
@@ -305,22 +333,27 @@ export function parseAllowedSigners(text) {
 }
 
 /**
- * Parse a revocation list: one revoked key per line as bare base64 or
- * `ssh-ed25519 <base64>`. Unknown lines are ignored (never fail closed here;
- * an unparseable revocation entry cannot match, and key parsing already
- * fails closed elsewhere).
+ * Parse a revocation list (OSA-5.1): revoked keys as bare base64 or
+ * `ssh-ed25519 <base64>`; revoked decision nonces as bare nonce tokens.
+ * Unknown lines are ignored (never fail closed here; an unparseable entry
+ * cannot match, and key parsing already fails closed elsewhere).
  * @param {string} text
- * @returns {Set<string>} revoked base64 key bodies
+ * @returns {{ keys: Set<string>, nonces: Set<string> }}
  */
 export function parseRevocations(text) {
-  const revoked = new Set();
+  const keys = new Set();
+  const nonces = new Set();
   for (const rawLine of String(text).split(/\r?\n/)) {
     const line = rawLine.trim();
     if (line === "" || line.startsWith("#")) continue;
     const candidate = extractKeyBody(line.split(/\s+/));
-    if (candidate !== null) revoked.add(candidate);
+    if (candidate !== null) {
+      keys.add(candidate);
+      continue;
+    }
+    if (NONCE_RE.test(line)) nonces.add(line);
   }
-  return revoked;
+  return { keys, nonces };
 }
 
 /**
@@ -382,8 +415,9 @@ export function validateRecord(record, ctx) {
 }
 
 /**
- * Read a file at a git ref (null when absent). Symlinks are not followed:
- * a symlinked path fails closed as unreadable.
+ * Read a file at a git ref. Absent/non-blob paths return present:false;
+ * any command failure throws (fail closed — a failed read must never
+ * masquerade as an absent file). Symlinks are not followed.
  * @param {string} repoDir
  * @param {string} sha 40/64-hex commit
  * @param {string} rel repo-relative path (no leading slash, no ..)
@@ -393,13 +427,8 @@ export function readFileAtRef(repoDir, sha, rel) {
   if (rel.startsWith("/") || rel.split("/").includes("..")) {
     throw new Error(`refusing unsafe path '${rel}'`);
   }
-  let mode;
-  try {
-    mode = runEvidenceGit(repoDir, ["ls-tree", sha, "--", rel]);
-  } catch {
-    return { present: false, text: null };
-  }
-  const match = mode.match(/^(\d{6}) blob /);
+  const listing = runEvidenceGit(repoDir, ["ls-tree", sha, "--", rel]);
+  const match = listing.match(/^(\d{6}) blob /m);
   if (!match || (match[1] !== "100644" && match[1] !== "100755")) {
     return { present: false, text: null };
   }
@@ -408,11 +437,31 @@ export function readFileAtRef(repoDir, sha, rel) {
 }
 
 /**
+ * Byte-exact variant of readFileAtRef for digest-covered artifacts.
+ * @param {string} repoDir
+ * @param {string} sha 40/64-hex commit
+ * @param {string} rel repo-relative path (no leading slash, no ..)
+ * @returns {{ present: boolean, bytes: Buffer|null }}
+ */
+export function readFileBytesAtRef(repoDir, sha, rel) {
+  if (rel.startsWith("/") || rel.split("/").includes("..")) {
+    throw new Error(`refusing unsafe path '${rel}'`);
+  }
+  const listing = runEvidenceGit(repoDir, ["ls-tree", sha, "--", rel]);
+  const match = listing.match(/^(\d{6}) blob /m);
+  if (!match || (match[1] !== "100644" && match[1] !== "100755")) {
+    return { present: false, bytes: null };
+  }
+  const bytes = runEvidenceGitRaw(repoDir, ["show", `${sha}:${rel}`]);
+  return { present: true, bytes };
+}
+
+/**
  * Verify a canonical record against enrolled, non-revoked keys.
  * @param {string} armor
  * @param {string} canonical
  * @param {{ principals: string, rawKey: Buffer }[]} eligible
- * @param {Set<string>} revoked base64 bodies from parseRevocations
+ * @param {Set<string>} revoked revoked base64 key bodies
  * @param {Map<string, string>} keyBodyByRaw base64 body per key (for revocation check)
  * @returns {{ verified: boolean, principals: string|null }}
  */
@@ -504,9 +553,10 @@ export function evaluateFormA(opts) {
   if (!checked.ok) return { ok: false, reason: checked.reason };
   const { eligible } = parseAllowedSigners(signersText);
   if (eligible.length === 0) return { ok: false, reason: "UNVERIFIABLE_APPROVER" };
-  const revoked = parseRevocations(revocationsText ?? "");
+  const { keys: revokedKeys, nonces: revokedNonces } = parseRevocations(revocationsText ?? "");
+  if (revokedNonces.has(record.nonce)) return { ok: false, reason: "decision nonce revoked" };
   const keyBodyByRaw = buildKeyBodyMap(signersText);
-  const hit = verifyAgainstKeys(blocks.armor, checked.canonical, eligible, revoked, keyBodyByRaw);
+  const hit = verifyAgainstKeys(blocks.armor, checked.canonical, eligible, revokedKeys, keyBodyByRaw);
   if (!hit.verified) return { ok: false, reason: "OWNER_SIGNATURE_INVALID" };
   return { ok: true, reason: "verified KyPython approval", detail: hit.principals };
 }
@@ -522,9 +572,16 @@ export function evaluateFormA(opts) {
 export function evaluateFormB(opts) {
   const { repoDir, baseSha, ctx, signersText, revocationsText } = opts;
   const dir = `${PROOF_DIR}/${ctx.pr}/${ctx.headSha}`;
-  const recordFile = readFileAtRef(repoDir, baseSha, `${dir}/record.json`);
-  const sigFile = readFileAtRef(repoDir, baseSha, `${dir}/record.sig`);
-  const evidenceFile = readFileAtRef(repoDir, baseSha, `${dir}/evidence.bin`);
+  let recordFile;
+  let sigFile;
+  let evidenceFile;
+  try {
+    recordFile = readFileAtRef(repoDir, baseSha, `${dir}/record.json`);
+    sigFile = readFileAtRef(repoDir, baseSha, `${dir}/record.sig`);
+    evidenceFile = readFileBytesAtRef(repoDir, baseSha, `${dir}/evidence.bin`);
+  } catch {
+    return { ok: false, reason: "EVIDENCE_FETCH_FAILED" };
+  }
   if (!recordFile.present || !sigFile.present || !evidenceFile.present) {
     return { ok: false, reason: "no base-ref proof artifact" };
   }
@@ -540,19 +597,17 @@ export function evaluateFormB(opts) {
   });
   const checked = validateRecord(withDigest, ctx);
   if (!checked.ok) return { ok: false, reason: checked.reason };
-  const evidenceDigest = crypto
-    .createHash("sha256")
-    .update(evidenceFile.text, "utf8")
-    .digest("hex");
+  const evidenceDigest = crypto.createHash("sha256").update(evidenceFile.bytes).digest("hex");
   if (record.evidence_digest !== evidenceDigest) {
     return { ok: false, reason: "evidence digest mismatch" };
   }
   const canonical = canonicalizeRecord({ ...withDigest, evidence_digest: record.evidence_digest });
   const { eligible } = parseAllowedSigners(signersText);
   if (eligible.length === 0) return { ok: false, reason: "UNVERIFIABLE_APPROVER" };
-  const revoked = parseRevocations(revocationsText ?? "");
+  const { keys: revokedKeys, nonces: revokedNonces } = parseRevocations(revocationsText ?? "");
+  if (revokedNonces.has(record.nonce)) return { ok: false, reason: "decision nonce revoked" };
   const keyBodyByRaw = buildKeyBodyMap(signersText);
-  const hit = verifyAgainstKeys(sigFile.text.trim(), canonical, eligible, revoked, keyBodyByRaw);
+  const hit = verifyAgainstKeys(sigFile.text.trim(), canonical, eligible, revokedKeys, keyBodyByRaw);
   if (!hit.verified) return { ok: false, reason: "OWNER_SIGNATURE_INVALID" };
   return { ok: true, reason: "verified out-of-band artifact" };
 }
@@ -675,41 +730,58 @@ export function evaluate(args, nowMs = Date.now()) {
   } catch {
     return block("EVIDENCE_FETCH_FAILED", "base ref is absent; reevaluation will retry");
   }
+  // PR-introduced files come from the merge-base, so base-only landings can
+  // never turn a docs-only PR UI-changing (A11Y-7.4). Config comparisons
+  // still read the base tip. Filenames travel NUL-delimited and untrimmed so
+  // quoted/odd names cannot slip past the filter.
   let changedFiles;
+  let mergeBase;
   try {
-    changedFiles = runEvidenceGit(repoDir, ["diff", "--no-renames", "--name-only", baseSha, headSha])
-      .split("\n")
-      .map((l) => l.trim())
+    mergeBase = runEvidenceGit(repoDir, ["merge-base", baseSha, headSha]);
+    const raw = runEvidenceGitRaw(repoDir, [
+      "diff",
+      "--no-renames",
+      "--name-only",
+      "-z",
+      mergeBase,
+      headSha,
+    ]);
+    changedFiles = raw
+      .toString("utf8")
+      .split("\0")
       .filter((l) => l !== "");
   } catch {
     return block("EVIDENCE_FETCH_FAILED", "diff enumeration failed; reevaluation will retry");
   }
-  const readAt = (sha, rel) => {
-    try {
-      return readFileAtRef(repoDir, sha, rel);
-    } catch {
-      return { present: false, text: null };
-    }
-  };
-  const baseA11y = readAt(baseSha, ".a11y.yml").text;
-  const headA11y = readAt(headSha, ".a11y.yml").text;
+  // Config and key reads fail closed as blocking verdicts (never as
+  // "absent", and never as a silent empty revocation list).
+  let baseA11y;
+  let headA11y;
+  let signersText;
+  let revocationsText;
+  try {
+    baseA11y = readFileAtRef(repoDir, baseSha, ".a11y.yml").text;
+    headA11y = readFileAtRef(repoDir, headSha, ".a11y.yml").text;
+    const signersFile = readFileAtRef(repoDir, baseSha, SIGNERS_PATH);
+    const revocationsFile = readFileAtRef(repoDir, baseSha, REVOCATIONS_PATH);
+    signersText = signersFile.present ? signersFile.text : null;
+    revocationsText = revocationsFile.present ? revocationsFile.text : "";
+  } catch {
+    return block("EVIDENCE_FETCH_FAILED", "config or key read failed; reevaluation will retry");
+  }
   const classification = classifyConfigChange({
     baseConfigRaw: baseA11y,
     headConfigRaw: headA11y,
     changedFiles,
   });
 
-  const signersFile = readAt(baseSha, SIGNERS_PATH);
-  const revocationsFile = readAt(baseSha, REVOCATIONS_PATH);
-  const signersText = signersFile.present ? signersFile.text : null;
-  const revocationsText = revocationsFile.present ? revocationsFile.text : "";
-
+  const usableKey = signersText !== null && parseAllowedSigners(signersText).eligible.length > 0;
   if (classification.requiresOwnerProof) {
     const trigger = classification.reasons.includes("ui-downgrade")
       ? "ui-downgrade"
       : "waiver-change";
-    if (signersText === null) {
-      return block("UNVERIFIABLE_APPROVER", "no owner key pinned on base; fails closed until OSA B1");
+    if (!usableKey) {
+      return block("UNVERIFIABLE_APPROVER", "no usable owner key pinned on base; fails closed until OSA B1");
     }
     let reviews;
     try {
@@ -750,8 +822,8 @@ export function evaluate(args, nowMs = Date.now()) {
   } catch {
     return block("EVIDENCE_FETCH_FAILED", "reviews payload unreadable; reevaluation will retry");
   }
-  if (signersText === null) {
-    return block("UNVERIFIABLE_APPROVER", "no owner key pinned on base; fails closed until OSA B1");
+  if (!usableKey) {
+    return block("UNVERIFIABLE_APPROVER", "no usable owner key pinned on base; fails closed until OSA B1");
   }
   const shared = { reviews, ctx, signersText, revocationsText };
   const formA = evaluateFormA(shared);
@@ -808,7 +880,7 @@ export function runCli(argv = process.argv.slice(2), nowMs = Date.now()) {
 const invokedAsCli =
   typeof process !== "undefined" &&
   process.argv[1] !== undefined &&
-  import.meta.url === new URL(`file://${process.argv[1]}`, "file:///").href;
+  import.meta.url === pathToFileURL(process.argv[1]).href;
 if (invokedAsCli) {
   process.exitCode = runCli();
 }

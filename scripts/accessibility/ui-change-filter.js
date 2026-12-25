@@ -9,6 +9,8 @@
  * Pure ESM, zero external dependencies (Node built-ins only).
  */
 
+import { pathToFileURL } from "node:url";
+
 const CONFIRMED_FRONTEND_EXTENSIONS = Object.freeze([
   "html",
   "htm",
@@ -73,7 +75,8 @@ export function globToRegExp(glob) {
       i += 1;
     }
   }
-  return new RegExp(`^${out}$`, "i");
+  // `s` (dotAll): `**` must also span newlines, which are valid in repo paths.
+  return new RegExp(`^${out}$`, "is");
 }
 
 /**
@@ -94,6 +97,7 @@ export function filterChangedFiles(changedFiles, options = {}) {
   const prefixes = servingPaths
     .map(normalizePath)
     .filter((p) => p !== null)
+    .map((p) => p.toLowerCase())
     .map((p) => (p.endsWith("/") ? p : `${p}/`));
 
   const matched = [];
@@ -143,7 +147,7 @@ export function runCli(argv = process.argv.slice(2)) {
 const invokedAsCli =
   typeof process !== "undefined" &&
   process.argv[1] !== undefined &&
-  import.meta.url === new URL(`file://${process.argv[1]}`, "file:///").href;
+  import.meta.url === pathToFileURL(process.argv[1]).href;
 if (invokedAsCli) {
   try {
     process.exitCode = runCli();
