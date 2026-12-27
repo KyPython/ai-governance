@@ -26,12 +26,12 @@ env:
   # sha256sum format ("<digest>  <path relative to the gate checkout>"). Update together with the scripts.
   GATE_SCRIPT_SHA256: |
     69969a19d03edbb7331013c45b395b9e190c96f105e7c7c73262d4c3c0a42647  scripts/accessibility/classify.js
-    baa5361bdd286de6b5357e5b927dd07b68dc799d0ba6dd1e9cf18b9af03c3109  scripts/accessibility/url-validate.js
-    909d8bb8e8f280e5fe992172943e426a41ccf9bbf8d1b89a9b8dab690e0468e3  scripts/accessibility/waivers.js
-    6f6e9fece3a2279c8204344163c2e6cd74c8e97aeaff2036d6a092b3894d41ac  scripts/accessibility/capture.js
-    77fcbc974d57bd0509d906b7764f4d2d233cddca3b6256d706c2c96d5253ae01  scripts/accessibility/evidence.js
+    29b444cf216d2fc8e6df09310018353a8672e44a50d5b3713b38d7aded3f50dc  scripts/accessibility/url-validate.js
+    baba1e4c7457c8f89ee7f70c3a09a9e401e9d0f5e97658152bd9b4323f247154  scripts/accessibility/waivers.js
+    b4553e9690a398c50a447c1479eeab32250b6f3fe52564c3805d8067495483bd  scripts/accessibility/capture.js
+    52af9fadae07f634c49e19ea752358357b697616adfcc303c29f058e455c9735  scripts/accessibility/evidence.js
     fdeb7e00dbbdb2f6fde53a68846ff12b8d894be9fa75290d9903b54daf3d4cc1  scripts/accessibility/summary.js
-    dcac6fece7037d102db03fb7b1dbf347de05fafbd6126167d5461588453ef1dd  scripts/accessibility/evaluator.js
+    ddb4964c017b3db4d0864a9774e49d84d7eb7dd8c984917961b3f09e0230ee2b  scripts/accessibility/evaluator.js
     87bcaf8cb200a93504bea850facf0a81e99b7bbe5f4498d6b2b6210577d28e50  scripts/accessibility/pin-integrity.js
     8c8e87a5e94a44f6bb4f0dbe3369e7168882c7b9d09a71eff552c9953af4206e  scripts/accessibility/package.json
     02e6ce1f138823ff913f1ab2241b5e063a97add3257dc96d7a6e75fed0875c24  scripts/accessibility/package-lock.json
@@ -401,7 +401,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Download evidence by immutable artifact-id
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.capture.outputs.artifact-id }}
           path: ${{ runner.temp }}/evidence-download

@@ -39,8 +39,6 @@ function makePinnedTools(root, overrides = {}) {
     axeCliVersion: "4.10.2",
     axeCoreVersion: "4.10.2",
     lhciCliVersion: "0.15.1",
-    axeBin: "/usr/local/bin/axe",
-    lhciBin: "/usr/local/bin/lhci",
     browser: {
       name: "chromium",
       binaryPath: browserPath,
@@ -231,13 +229,13 @@ test("A11Y-2.4: ambient runnerEnv drops invalid shell keys/control values while 
     scannerRunner: {
       runAxe: async ({ args, env }) => {
         observedScannerEnv = env;
-        fs.writeFileSync(args[args.indexOf("--save") + 1], JSON.stringify([{ url: args[0], violations: [] }]));
+        fs.writeFileSync(path.join(args.dir, args.save), JSON.stringify([{ url: args.url, violations: [] }]));
         return { exitCode: 0, stdout: "", stderr: "" };
       },
-      runLighthouse: async ({ cwd }) => {
+      runLighthouse: async ({ args, cwd }) => {
         const lhDir = path.join(cwd, ".lighthouseci");
         fs.mkdirSync(lhDir, { recursive: true });
-        fs.writeFileSync(path.join(lhDir, "lhr-1.json"), JSON.stringify({ categories: { accessibility: { score: 0.99 } } }));
+        fs.writeFileSync(path.join(lhDir, "lhr-1.json"), JSON.stringify({ finalDisplayedUrl: args.url, categories: { accessibility: { score: 0.99 } } }));
         return { exitCode: 0, stdout: "", stderr: "" };
       },
     },
@@ -299,18 +297,18 @@ test("A11Y-2.4: axe pass-1 stages inside scratch so pass-2 failure leaves no par
     },
     scannerRunner: {
       runAxe: async ({ args }) => {
-        const outPath = args[args.indexOf("--save") + 1];
-        if (!args.includes("label-content-name-mismatch")) {
+        const outPath = path.join(args.dir, args.save);
+        if (!args.rules?.includes("label-content-name-mismatch")) {
           pass1SavePath = outPath;
-          fs.writeFileSync(outPath, JSON.stringify([{ url: args[0], violations: [] }]));
+          fs.writeFileSync(outPath, JSON.stringify([{ url: args.url, violations: [] }]));
           return { exitCode: 0, stdout: "", stderr: "" };
         }
         return { exitCode: 2, stdout: "", stderr: "pass 2 crashed" };
       },
-      runLighthouse: async ({ cwd }) => {
+      runLighthouse: async ({ args, cwd }) => {
         const lhDir = path.join(cwd, ".lighthouseci");
         fs.mkdirSync(lhDir, { recursive: true });
-        fs.writeFileSync(path.join(lhDir, "lhr-1.json"), JSON.stringify({ categories: { accessibility: { score: 0.99 } } }));
+        fs.writeFileSync(path.join(lhDir, "lhr-1.json"), JSON.stringify({ finalDisplayedUrl: args.url, categories: { accessibility: { score: 0.99 } } }));
         return { exitCode: 0, stdout: "", stderr: "" };
       },
     },
@@ -800,10 +798,10 @@ test("A11Y-2.4: runCapture rejects pin overrides/retries before container launch
         if (rootAxeHits === 1) {
           return { exitCode: 1, stdout: "", stderr: "ETIMEDOUT transient axe error" };
         }
-        fs.writeFileSync(args[args.indexOf("--save") + 1], JSON.stringify([{ url: args[0], violations: [] }]));
+        fs.writeFileSync(path.join(args.dir, args.save), JSON.stringify([{ url: args.url, violations: [] }]));
         return { exitCode: 0, stdout: "", stderr: "" };
       },
-      runLighthouse: async ({ cwd, timeoutMs }) => {
+      runLighthouse: async ({ args, cwd, timeoutMs }) => {
         observedScanTimeouts.push(timeoutMs);
         rootLhHits += 1;
         if (rootLhHits === 1) {
@@ -811,7 +809,7 @@ test("A11Y-2.4: runCapture rejects pin overrides/retries before container launch
         }
         const lhDir = path.join(cwd, ".lighthouseci");
         fs.mkdirSync(lhDir, { recursive: true });
-        fs.writeFileSync(path.join(lhDir, "lhr-1.json"), JSON.stringify({ categories: { accessibility: { score: 1 } } }));
+        fs.writeFileSync(path.join(lhDir, "lhr-1.json"), JSON.stringify({ finalDisplayedUrl: args.url, categories: { accessibility: { score: 1 } } }));
         return { exitCode: 0, stdout: "", stderr: "" };
       },
     },
@@ -908,9 +906,9 @@ test("A11Y-2.4: identical commit and rendered output across two independent runs
       },
       scannerRunner: {
         runAxe: async ({ args }) => {
-          const outPath = args[args.indexOf("--save") + 1];
-          const targetUrl = args[0];
-          const isExtra = args.includes("label-content-name-mismatch");
+          const outPath = path.join(args.dir, args.save);
+          const targetUrl = args.url;
+          const isExtra = args.rules?.includes("label-content-name-mismatch");
           const violations =
             !isExtra && targetUrl.includes("/checkout")
               ? [
@@ -950,7 +948,7 @@ test("A11Y-2.4: identical commit and rendered output across two independent runs
         runLighthouse: async ({ args, cwd }) => {
           const lhDir = path.join(cwd, ".lighthouseci");
           fs.mkdirSync(lhDir, { recursive: true });
-          const urlArg = args.find((a) => a.startsWith("--url=")).slice("--url=".length);
+          const urlArg = args.url;
           const baseScore = urlArg.includes("/checkout") ? 0.88 : 0.99;
           const score = Math.max(0, Math.min(1, baseScore + scoreDelta));
           fs.writeFileSync(
@@ -1026,7 +1024,8 @@ test("A11Y-2.4: identical commit and rendered output across two independent runs
   // Confirm ephemeral port in actualUrl and axe/lighthouse URLs was normalized back to declared origin
   const redirectNorm = norm1.records.find((r) => r.declaredUrl === "http://localhost:4173/redirect#/app");
   assert.equal(redirectNorm.actualUrl, "http://localhost:4173/landing?v=1#/app");
-  assert.equal(redirectNorm.lighthouse.requestedUrl, "http://localhost:4173/redirect#/app");
+  assert.equal(redirectNorm.lighthouse.requestedUrl, redirectNorm.actualUrl);
+  assert.equal(redirectNorm.lighthouse.finalDisplayedUrl, redirectNorm.actualUrl);
 
   // Confirm different rendered score yields distinct canonical outcome
   assert.notEqual(JSON.stringify(norm1), JSON.stringify(normDiff));
@@ -1066,6 +1065,7 @@ test("A11Y-2.4: failed runs with different ephemeral ports/timestamps normalize 
   });
 
   const runFailedReadiness = async ({ port, runId, attempt, runTimestamp }) => {
+    let elapsedMs = 0;
     const transport = createInMemoryHttpTransport((_req, res) => {
       res.writeHead(503);
       res.end("down");
@@ -1092,8 +1092,8 @@ test("A11Y-2.4: failed runs with different ephemeral ports/timestamps normalize 
       runId,
       attempt,
       commitSha: "f".repeat(40),
-      sleepFn: async () => {},
-      nowFn: undefined,
+      sleepFn: async (ms) => { elapsedMs += ms; },
+      nowFn: () => elapsedMs,
       timestamp: () => runTimestamp,
       runnerEnv: { PATH: "/usr/bin" },
       tools,

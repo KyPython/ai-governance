@@ -223,34 +223,51 @@ function parsePositiveInteger(raw) {
 }
 
 /**
- * Strip head/title metadata, comments, scripts, styles, noscript fallbacks, and tags to
- * detect empty rendered HTML shells (such as unmounted SPA root containers).
+ * Look for text in serialized HTML, ignoring metadata and non-rendered content.
+ * This is an emptiness check only. It never emits or sanitizes markup.
  *
  * @param {string} html
  * @returns {boolean}
  */
 function isEmptyHtmlShell(html) {
-  const replaceUntilStable = (input, pattern, replacement) => {
-    let current = input;
-    while (true) {
-      const next = current.replace(pattern, replacement);
-      if (next === current) {
-        return next;
-      }
-      current = next;
+  const ignored = new Set(["head", "title", "script", "style", "noscript", "template"]);
+  const tag = /<(\/?)([a-z][\w:.-]*)(?=[\s/>])/iy;
+  let hidden = null;
+  let cursor = 0;
+  while (cursor < html.length) {
+    const start = html.indexOf("<", cursor);
+    if (!hidden && html.slice(cursor, start < 0 ? html.length : start).trim()) return false;
+    if (start < 0) break;
+    if (!hidden && html.startsWith("<!--", start)) {
+      const end = html.indexOf("-->", start + 4);
+      if (end < 0) return true;
+      cursor = end + 3;
+      continue;
     }
-  };
 
-  let visible = html;
-  visible = replaceUntilStable(visible, /<!--[\s\S]*?-->/g, "");
-  visible = replaceUntilStable(visible, /<head\b[^>]*>[\s\S]*?<\/head>/gi, "");
-  visible = replaceUntilStable(visible, /<title\b[^>]*>[\s\S]*?<\/title>/gi, "");
-  visible = replaceUntilStable(visible, /<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
-  visible = replaceUntilStable(visible, /<style\b[^>]*>[\s\S]*?<\/style>/gi, "");
-  visible = replaceUntilStable(visible, /<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, "");
-  visible = replaceUntilStable(visible, /<[^>]+>/g, "");
-  visible = visible.trim();
-  return visible.length === 0;
+    tag.lastIndex = start;
+    const match = tag.exec(html);
+    const name = match?.[2].toLowerCase();
+    if (hidden && (name !== hidden || !match[1])) {
+      // A less-than sign in a script is not necessarily the start of a tag.
+      cursor = start + 1;
+      continue;
+    }
+    if (hidden) hidden = null;
+    else if (match && !match[1] && ignored.has(name)) hidden = name;
+
+    // Attribute values may themselves contain '>'.
+    let quote = null;
+    cursor = start + 1;
+    while (cursor < html.length) {
+      const char = html[cursor++];
+      if (quote) {
+        if (char === quote) quote = null;
+      } else if (char === '"' || char === "'") quote = char;
+      else if (char === ">") break;
+    }
+  }
+  return true;
 }
 
 /**
@@ -1647,8 +1664,7 @@ function buildRowFindingsMap(entries, rawFindings) {
 function buildUrlSummaryRow({
   entry,
   rowFindings,
-  waiverKeySet,
-  repoNormalized,
+  waivedFindings,
   waiverValidationOk,
   lhMeasured,
   opts,
@@ -1678,11 +1694,7 @@ function buildUrlSummaryRow({
     const minMap = new Map();
 
     for (const pf of rowFindings) {
-      const isWaived =
-        !pf.ruleError &&
-        pf.normalizedUrl !== null &&
-        waiverKeySet.has(`${repoNormalized}\0${pf.normalizedUrl}\0${pf.rule}`);
-      if (isWaived) {
+      if (waivedFindings.has(pf)) {
         waivedCount += 1;
         continue;
       }
@@ -1764,25 +1776,22 @@ function buildEvaluationOutcome({
   globalAxe,
   globalLh,
   lhByDeclaredUrl,
-  repositoryForWaivers,
   ephemeralPort,
   opts,
   retainedDiagnostics,
   fullArtifactRef,
 }) {
   const waiverOk = Boolean(!waiverLoadError && !waiverEvalError && globalAxe?.waiverValidationOk);
-  const waiverKeySet = new Set(
-    (loadedWaivers?.active ?? []).map((w) => `${w.repositoryNormalized}\0${w.normalizedUrl}\0${w.rule}`),
-  );
-  const repoNormalized = String(repositoryForWaivers || "").trim().toLowerCase();
+  // applyWaivers shares each raw finding with its disposition. Reuse that
+  // decision even if two findings have the same URL and rule but different impacts.
+  const waivedFindings = new Set(globalAxe?.waivedFindings);
   const rowFindingsMap = buildRowFindingsMap(perUrlRes.entries, globalAxe?.rawFindings);
 
   const urlResults = perUrlRes.entries.map((entry) =>
     buildUrlSummaryRow({
       entry,
       rowFindings: rowFindingsMap.get(entry) ?? null,
-      waiverKeySet,
-      repoNormalized,
+      waivedFindings,
       waiverValidationOk: Boolean(globalAxe?.waiverValidationOk),
       lhMeasured: lhByDeclaredUrl.get(entry.declaredUrl),
       opts,
@@ -2075,7 +2084,6 @@ export async function evaluateEvidence(options = {}) {
     globalAxe,
     globalLh,
     lhByDeclaredUrl,
-    repositoryForWaivers,
     ephemeralPort,
     opts,
     retainedDiagnostics,

@@ -11,6 +11,7 @@ import {
   buildAxeInvocationPlans,
   buildLhciCollectArgs,
   runCapture,
+  runLighthouseOnce,
 } from "../../scripts/accessibility/capture.js";
 import {
   EVIDENCE_SCHEMA_VERSION,
@@ -111,6 +112,21 @@ test("A11Y-10.1 / A11Y-10.4: rejects evidenceRoot inside PR workspace, gateDir, 
       }),
     /workspace/i,
   );
+
+  // A11Y-1.8: two leading dots in a *name* do not leave the workspace.
+  for (const parent of [workspaceDir, gateDir]) {
+    assert.throws(
+      () => resolveUrlEvidenceDir({
+        evidenceRoot: path.join(parent, "..evidence", "reports"),
+        url: "http://localhost:4173/",
+        runId: "100",
+        attempt: 1,
+        workspaceDir,
+        gateDir,
+      }),
+      /must remain outside/,
+    );
+  }
 
   // Inside gateDir -> rejected
   assert.throws(
@@ -613,16 +629,17 @@ test("A11Y-1.7 / A11Y-2.2: buildAxeInvocationPlans enables label-content-name-mi
     viewport: { width: 1280, height: 720 },
   });
   assert.equal(plansLegacy.length, 2);
-  assert.equal(plansLegacy[0].args.includes("--tags"), true);
-  assert.equal(plansLegacy[0].args.includes("wcag2a,wcag21a,wcag22a"), true);
-  assert.equal(plansLegacy[0].args.includes("--exit"), false);
-  assert.deepEqual(plansLegacy[1].args.slice(0, 5), [
-    "http://127.0.0.1:45123/about",
-    "--rules",
-    "label-content-name-mismatch",
-    "--save",
-    "/tmp/ev/axe-253.json",
-  ]);
+  assert.deepEqual(plansLegacy[0].args.tags, ["wcag2a", "wcag21a", "wcag22a"]);
+  assert.deepEqual(plansLegacy[1].args.rules, ["label-content-name-mismatch"]);
+  for (const { args, savePath } of plansLegacy) {
+    assert.equal(args.url, "http://127.0.0.1:45123/about");
+    assert.equal(Boolean(args.exit), false);
+    assert.equal(args.chromePath, "/usr/bin/chromium");
+    assert.equal(args.chromedriverPath, "/usr/bin/chromedriver");
+    assert.deepEqual(args.chromeOptions, ["window-size=1280,720"]);
+    assert.equal(args.save, path.basename(savePath));
+    assert.equal(path.join(args.dir, args.save), savePath);
+  }
 
   const plansModern = buildAxeInvocationPlans({
     url: "http://127.0.0.1:45123/about",
@@ -632,7 +649,8 @@ test("A11Y-1.7 / A11Y-2.2: buildAxeInvocationPlans enables label-content-name-mi
     viewport: { width: 1440, height: 900 },
   });
   assert.equal(plansModern.length, 1);
-  assert.equal(plansModern[0].args.includes("wcag2a,wcag21a,wcag22a"), true);
+  assert.deepEqual(plansModern[0].args.tags, ["wcag2a", "wcag21a", "wcag22a"]);
+  assert.deepEqual(plansModern[0].args.chromeOptions, ["window-size=1440,900"]);
 
   const lhciArgs = buildLhciCollectArgs({
     url: "http://127.0.0.1:45123/about",
@@ -644,11 +662,34 @@ test("A11Y-1.7 / A11Y-2.2: buildAxeInvocationPlans enables label-content-name-mi
     },
     chromePath: "/usr/bin/chromium",
   });
-  assert.equal(lhciArgs[0], "collect");
-  assert.equal(lhciArgs.includes("--url=http://127.0.0.1:45123/about"), true);
-  assert.equal(lhciArgs.includes("--numberOfRuns=1"), true);
-  assert.equal(lhciArgs.includes("--settings.screenEmulation.width=1440"), true);
-  assert.equal(lhciArgs.includes("--settings.screenEmulation.height=900"), true);
+  assert.equal(lhciArgs.url, "http://127.0.0.1:45123/about");
+  assert.equal(lhciArgs.numberOfRuns, 1);
+  assert.equal(lhciArgs.chromePath, "/usr/bin/chromium");
+  assert.deepEqual(lhciArgs.settings.onlyCategories, ["accessibility"]);
+  assert.equal(lhciArgs.settings.screenEmulation.width, 1440);
+  assert.equal(lhciArgs.settings.screenEmulation.height, 900);
+  assert.throws(() => buildLhciCollectArgs({ url: lhciArgs.url, numberOfRuns: 2 }), /pinned at 1/);
+});
+
+test("A11Y-2.4: use the single-attempt Lighthouse runner even when a second attempt would succeed", async () => {
+  const url = "http://127.0.0.1:45123/checkout";
+  const settings = { onlyCategories: ["accessibility"] };
+  let attempts = 0;
+  const runner = {
+    async run(target, options) {
+      attempts += 1;
+      assert.equal(target, url);
+      assert.deepEqual(options, { settings, chromePath: "/pinned/chrome" });
+      if (attempts === 1) throw new Error("first attempt failed");
+      return "{}";
+    },
+    async runUntilSuccess() {
+      assert.fail("LHCI collect would retry after a failed browser invocation");
+    },
+  };
+  const args = { url, settings, chromePath: "/pinned/chrome", numberOfRuns: 1 };
+  await assert.rejects(runLighthouseOnce(runner, args), /first attempt failed/);
+  assert.equal(attempts, 1);
 });
 
 test("A11Y-10.1 / A11Y-10.4 / A11Y-2.2 / A11Y-2.4: runCapture scans EVERY url in urls[] with both axe (<4.14.0 2.5.3 rule) and Lighthouse, preserves post-redirect actualUrl, and distinguishes violations from tool errors", async (t) => {
@@ -720,8 +761,6 @@ test("A11Y-10.1 / A11Y-10.4 / A11Y-2.2 / A11Y-2.4: runCapture scans EVERY url in
       axeCliVersion: "4.10.2",
       axeCoreVersion: "4.10.2",
       lhciCliVersion: "0.15.1",
-      axeBin: "/usr/local/bin/axe",
-      lhciBin: "/usr/local/bin/lhci",
       ...pinnedTools,
     },
     httpRequest: transport.httpRequest,
@@ -736,10 +775,9 @@ test("A11Y-10.1 / A11Y-10.4 / A11Y-2.2 / A11Y-2.4: runCapture scans EVERY url in
     scannerRunner: {
       runAxe: async ({ args }) => {
         axeCalls.push(args);
-        const saveIdx = args.indexOf("--save");
-        const outPath = args[saveIdx + 1];
-        const targetUrl = args[0];
-        const isMismatchPass = args.includes("label-content-name-mismatch");
+        const outPath = path.join(args.dir, args.save);
+        const targetUrl = args.url;
+        const isMismatchPass = args.rules?.includes("label-content-name-mismatch");
         const violations =
           !isMismatchPass && targetUrl.endsWith("/checkout")
             ? [{ id: "image-alt", impact: "critical", nodes: [{ target: ["img"] }] }]
@@ -757,7 +795,7 @@ test("A11Y-10.1 / A11Y-10.4 / A11Y-2.2 / A11Y-2.4: runCapture scans EVERY url in
         lhCalls.push(args);
         const lhDir = path.join(cwd, ".lighthouseci");
         fs.mkdirSync(lhDir, { recursive: true });
-        const urlArg = args.find((a) => a.startsWith("--url=")).slice("--url=".length);
+        const urlArg = args.url;
         const score = urlArg.endsWith("/checkout") ? 0.78 : 0.99;
         fs.writeFileSync(
           path.join(lhDir, "lhr-1.json"),
@@ -795,8 +833,70 @@ test("A11Y-10.1 / A11Y-10.4 / A11Y-2.2 / A11Y-2.4: runCapture scans EVERY url in
     (r) => r.declaredUrl === "http://localhost:4173/legacy-home#/app",
   );
   assert.equal(redirectRec.actualUrl, "http://127.0.0.1:45123/home?v=2#/app");
+  assert.deepEqual(axeCalls.slice(2, 4).map((call) => call.url), [redirectRec.actualUrl, redirectRec.actualUrl]);
+  assert.equal(lhCalls[1].url, redirectRec.actualUrl);
   assert.equal(redirectRec.readinessStatus, 200);
   assert.equal(redirectRec.readinessPollOutcome, "ready");
+});
+
+test("A11Y-1.5: reject scanner navigation drift and missing final URLs in every report", async (t) => {
+  const root = makeTempDir(t);
+  const workspaceDir = path.join(root, "workspace");
+  fs.mkdirSync(workspaceDir);
+  const transport = createInMemoryHttpTransport((_req, res) => res.end("ok"), "127.0.0.1", 45125);
+  t.after(() => transport.close());
+  const paths = ["/primary", "/extra", "/lighthouse", "/missing-axe", "/missing-lh", "/drift"];
+  const result = await runCapture({
+    config: {
+      ui: true, build: "npm run build", preview: "npm run preview",
+      urls: paths.map((p) => `http://localhost:4173${p}`),
+      waitOnTimeoutMs: 500,
+      viewport: { width: 1280, height: 720 },
+    },
+    evidenceRoot: path.join(root, "evidence"),
+    workspaceDir,
+    copyWorkspace: false,
+    port: 45125,
+    runId: "55003",
+    attempt: 1,
+    commitSha: "3".repeat(40),
+    tools: { ...makePinnedTestBinaries(root), axeCliVersion: "4.10.2", axeCoreVersion: "4.10.2", lhciCliVersion: "0.15.1" },
+    httpRequest: transport.httpRequest,
+    containerRunner: {
+      start: async () => ({ containerId: "cid-55003" }),
+      inspect: async () => ({ running: true }),
+      logs: async () => "",
+      remove: async () => {},
+    },
+    scannerRunner: {
+      runAxe: async ({ args }) => {
+        let url = args.url;
+        if (url.endsWith("/primary")) url = "https://outside.invalid/";
+        if (url.endsWith("/extra") && args.rules) url = "http://127.0.0.1:45126/extra";
+        if (url.endsWith("/missing-axe")) url = undefined;
+        fs.writeFileSync(path.join(args.dir, args.save), JSON.stringify([{ url, violations: [] }]));
+        return { exitCode: 0 };
+      },
+      runLighthouse: async ({ args, cwd }) => {
+        let finalDisplayedUrl = args.url;
+        if (args.url.endsWith("/lighthouse")) finalDisplayedUrl = "http://localhost:45125/lighthouse";
+        if (args.url.endsWith("/missing-lh")) finalDisplayedUrl = undefined;
+        if (args.url.endsWith("/drift")) finalDisplayedUrl += "?different";
+        const dir = path.join(cwd, ".lighthouseci");
+        fs.mkdirSync(dir);
+        fs.writeFileSync(path.join(dir, "lhr-1.json"), JSON.stringify({
+          requestedUrl: args.url, finalDisplayedUrl, categories: { accessibility: { score: 1 } },
+        }));
+        return { exitCode: 0 };
+      },
+    },
+  });
+  assert.equal(result.manifest.records.length, paths.length);
+  for (const record of result.manifest.records) {
+    assert.equal(record.toolError, true, record.declaredUrl);
+    assert.match(record.toolErrorReason, /scanner URL/i);
+  }
+  assert.equal(result.ok, false);
 });
 
 test("A11Y-10.1 / A11Y-10.2 / A11Y-2.4: Lighthouse runtimeError, failed scanner exit without retry, and early readiness failure write stage-errors.log + manifestSha256", async (t) => {
@@ -851,11 +951,11 @@ test("A11Y-10.1 / A11Y-10.2 / A11Y-2.4: Lighthouse runtimeError, failed scanner 
     },
     scannerRunner: {
       runAxe: async ({ args }) => {
-        const outPath = args[args.indexOf("--save") + 1];
-        fs.writeFileSync(outPath, JSON.stringify([{ url: args[0], violations: [] }]), "utf8");
+        const outPath = path.join(args.dir, args.save);
+        fs.writeFileSync(outPath, JSON.stringify([{ url: args.url, violations: [] }]), "utf8");
         return { exitCode: 0, stdout: "", stderr: "" };
       },
-      runLighthouse: async ({ cwd }) => {
+      runLighthouse: async ({ args, cwd }) => {
         lhAttempts += 1;
         const lhDir = path.join(cwd, ".lighthouseci");
         fs.mkdirSync(lhDir, { recursive: true });

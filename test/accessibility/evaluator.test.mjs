@@ -606,6 +606,14 @@ describe("A11Y-10.3 / A11Y-10.4 / A11Y-2.1 / A11Y-2.2 / A11Y-2.3: per-URL custod
         expectedCode: VERIFY_ERROR_CODES.E_EMPTY_RENDERED_APP,
       },
       {
+        name: "script and style content with whitespace before the end tag close",
+        url: {
+          declaredUrl: "http://localhost:4173/",
+          renderedHtml: "<body><script>if (a < b) run()</ScRiPt ><style>body{}</style\n><div></div></body>",
+        },
+        expectedCode: VERIFY_ERROR_CODES.E_EMPTY_RENDERED_APP,
+      },
+      {
         name: "missing HTTP readiness status on non-toolError record",
         url: {
           declaredUrl: "http://localhost:4173/",
@@ -738,7 +746,7 @@ function createTempRepoWithOrigin(t, initialFiles = {}) {
 
   fs.mkdirSync(remoteDir, { recursive: true });
   fs.mkdirSync(seedDir, { recursive: true });
-  gitRun(remoteDir, ["init", "--bare"]);
+  gitRun(remoteDir, ["init", "--bare", "--initial-branch=main"]);
 
   gitRun(seedDir, ["init", "-b", "main"]);
   gitRun(seedDir, ["config", "user.name", "Test"]);
@@ -890,6 +898,7 @@ exemptions:
           declaredUrl: "http://localhost:4173/legacy?tab=1#/view",
           actualUrl: "http://127.0.0.1:56123/legacy?tab=1#/view",
           lighthouseScore: 0.96,
+          renderedHtml: "<body><script>mount()</script ><main>Application ready</main></body>",
           violations: [{ id: "color-contrast", impact: "serious", nodes: [{ target: [".old"] }] }],
         },
         {
@@ -922,6 +931,42 @@ exemptions:
     assert.equal(cleanPass.appliedWaivers.length, 1);
     assert.match(cleanPass.summaryMarkdown, /Verdict:\s*\*\*PASS\*\*/);
     assert.match(cleanPass.summaryMarkdown, /color-contrast/);
+
+    // Matching a waived rule must not hide a malformed finding on the same URL.
+    const declaredUrl = "http://localhost:4173/legacy?tab=1#/view";
+    const mixed = buildCapturedEvidenceFixture(t, {
+      urls: [{
+        declaredUrl,
+        actualUrl: "http://127.0.0.1:56123/legacy?tab=1#/view",
+        lighthouseScore: 0.98,
+        violations: [
+          { id: "color-contrast", impact: "serious", nodes: [] },
+          { id: "color-contrast", impact: null, nodes: [] },
+        ],
+      }],
+    });
+    const mixedResult = await evaluateEvidence({
+      evidenceDir: mixed.evidenceDir,
+      uploadSucceeded: true,
+      artifactId: "5004",
+      expectedManifestSha256: mixed.manifestSha256,
+      expectedRunId: mixed.runId,
+      expectedAttempt: mixed.attempt,
+      expectedHeadSha: mixed.commitSha,
+      expectedUrls: [declaredUrl],
+      repository: "KyPython/visit-taniti",
+      repoDir: cloneDir,
+      baseRef: "main",
+      headRef: "HEAD",
+      ephemeralPort: 56123,
+      now,
+    });
+    assert.equal(mixedResult.passed, false);
+    assert.equal(mixedResult.appliedWaivers.length, 1);
+    assert.equal(mixedResult.remainingBlocking.length, 1);
+    assert.equal(mixedResult.urlResults[0].passed, false);
+    assert.equal(mixedResult.urlResults[0].axe.waivedCount, 1);
+    assert.equal(mixedResult.urlResults[0].axe.critical, 1);
   });
 
   it("A11Y-10.3: rejects symlinked subdirectory escapes inside evidenceDir and toolError=true records even with HTTP 200", async (t) => {

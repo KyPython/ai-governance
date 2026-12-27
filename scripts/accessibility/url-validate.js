@@ -89,7 +89,7 @@ function parseAndVerifyLocalUrl(rawUrl, options = {}) {
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new UrlValidationError(`Malformed URL: ${rawUrl}`, "ERR_INVALID_URL");
+    throw new UrlValidationError("Malformed URL", "ERR_INVALID_URL");
   }
 
   if (parsed.protocol !== "http:") {
@@ -98,7 +98,7 @@ function parseAndVerifyLocalUrl(rawUrl, options = {}) {
 
   const authorityMatch = HTTP_AUTHORITY_RE.exec(rawUrl);
   if (!authorityMatch) {
-    throw new UrlValidationError(`URL must include explicit // authority: ${rawUrl}`, "ERR_INVALID_URL");
+    throw new UrlValidationError("URL must include explicit // authority", "ERR_INVALID_URL");
   }
   const rawAuthority = authorityMatch[1];
 
@@ -288,7 +288,7 @@ function resolveRedirectTarget(rawLocation, currentParsed, boundaryOptions) {
     try {
       resolved = new URL(rawLocation, currentParsed.href);
     } catch {
-      throw new UrlValidationError(`Malformed redirect Location: ${rawLocation}`, "ERR_REDIRECT_BOUNDARY");
+      throw new UrlValidationError("Malformed redirect Location", "ERR_REDIRECT_BOUNDARY");
     }
     verified = parseAndVerifyLocalUrl(resolved.href, boundaryOptions);
   }
@@ -440,6 +440,7 @@ function requestSingleHttpHop(targetUrl, { method, timeoutMs, httpRequest }) {
  *   expectedPort?: number|string,
  *   maxRedirects?: number,
  *   timeoutMs?: number,
+ *   nowFn?: () => number,
  *   method?: "GET"|"HEAD",
  *   httpRequest?: typeof http.request
  * }} [opts]
@@ -488,13 +489,23 @@ export async function probeLocalUrlRedirectBoundary(rawUrl, opts = {}) {
 
   let current = initial;
   const redirectChain = [];
+  const now = opts?.nowFn ?? Date.now;
+  const deadline = now() + timeoutMs;
+  const remaining = () => {
+    const ms = deadline - now();
+    if (ms <= 0) {
+      throw new UrlValidationError(`HTTP probe timed out after ${timeoutMs}ms for ${initial.origin}`, "ERR_REQUEST_TIMEOUT");
+    }
+    return ms;
+  };
 
   while (true) {
     const { status, location } = await requestSingleHttpHop(current.parsed, {
       method,
-      timeoutMs,
+      timeoutMs: remaining(),
       httpRequest,
     });
+    remaining(); // A delayed callback can be delivered before the wall timer fires.
 
     if (REDIRECT_STATUSES.has(status)) {
       if (redirectChain.length >= maxRedirects) {

@@ -101,7 +101,7 @@ function resolveRealishPath(targetPath) {
  */
 export function isSameOrInside(base, candidate) {
   const rel = path.relative(base, candidate);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 /**

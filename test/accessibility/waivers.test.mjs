@@ -698,6 +698,30 @@ exemptions:
     assert.equal(res.moderateMinor[0].rule, "region");
   });
 
+  it("A11Y-4.4: missing and unknown impacts block even when the URL and rule match an active waiver", () => {
+    const url = "http://localhost:4173/legacy";
+    const repository = "KyPython/visit-taniti";
+    const rule = "color-contrast";
+    const res = applyWaivers({
+      repository,
+      now: NOW,
+      waivers: [{
+        repository, url, rule, reason: "Legacy embed", approver: "KyPython",
+        created: "2026-12-01", expires: "2027-01-01",
+      }],
+      findings: [
+        { url, id: rule, impact: "serious" },
+        { url, id: rule, impact: "unknown" },
+        { url, id: rule, impact: null },
+        { url, id: rule },
+      ],
+    });
+    assert.equal(res.waiverValidationOk, true);
+    assert.equal(res.passed, false);
+    assert.deepEqual(res.waivedFindings.map((item) => item.impact), ["serious"]);
+    assert.deepEqual(res.remainingBlocking.map((item) => item.impact), ["unknown", null, null]);
+  });
+
   it("A11Y-4.3 / A11Y-4.4: rejects expired or unvalidated raw waivers passed directly to applyWaivers and fails closed", () => {
     const expiredWaiver = {
       repository: "KyPython/visit-taniti",

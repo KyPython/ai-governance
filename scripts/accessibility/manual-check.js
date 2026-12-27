@@ -1,65 +1,48 @@
 /**
- * Accessibility enforcement — §7 Manual Verification Check Run verifier (`a11y-human-review`).
+ * Accessibility enforcement — §7 manual-check evaluator (Task 32).
  *
- * Pure ESM, zero external npm dependencies (Node 22 built-ins + `/usr/bin/ssh-keygen`).
- * Implements A11Y-1.10, A11Y-3.3, A11Y-4.1, A11Y-7.2, A11Y-7.3, A11Y-7.4, A11Y-7.5,
- * aligned with `Spec ID: OSA`.
+ * Evaluates `a11y-human-review` evidence for one PR head SHA without executing
+ * PR code: classifies the base..head diff (via classify.js), applies the
+ * Task 31 UI-change filter, and verifies Spec ID OSA owner proof
+ * (canonical JSON decision record + SSHSIG in namespace
+ * `ai-governance-a11y-review@v1`) for UI-changing, waiver-changing, and
+ * UI-downgrade PRs. Fails closed as UNVERIFIABLE_APPROVER until OSA B1 key
+ * enrollment (A11Y-7.5); no key is generated, stored, or enrolled here.
+ *
+ * Pure ESM, zero external dependencies (Node built-ins only). Signature
+ * verification is native Ed25519 via node:crypto over the PROTOCOL.sshsig
+ * message envelope; SSHSIG armor it cannot parse is rejected, never skipped.
  */
 
-import { spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { pathToFileURL } from "node:url";
 
-import {
-  classifyRepository,
-  detectWebServingDrift,
-  escapeWorkflowCommandValue,
-  parseYaml,
-} from "./classify.js";
-import { formatAnnotations, renderSummary } from "./summary.js";
-import { evaluateUiChangeFilter } from "./ui-change-filter.js";
-import { assessExemptFileChange } from "./waivers.js";
+import { classifyConfigChange } from "./classify.js";
+import { filterChangedFiles } from "./ui-change-filter.js";
 
-export const A11Y_REVIEW_NAMESPACE = "ai-governance-a11y-review@v1";
-export const A11Y_REVIEW_PURPOSE = "a11y-human-review";
-export const DEFAULT_OWNER_GITHUB_LOGIN = "KyPython";
-export const DEFAULT_SSH_KEYGEN_PATH = "/usr/bin/ssh-keygen";
-export const MAX_REVIEW_TTL_MS = 24 * 60 * 60 * 1000;
+export const HUMAN_REVIEW_NAMESPACE = "ai-governance-a11y-review@v1";
+export const OWNER_LOGIN = "KyPython";
+/**
+ * Pinned key locations, read from the trusted base ref tip (never PR head).
+ * These files do not exist on main yet (no OSA B1 enrollment), so every
+ * proof evaluates UNVERIFIABLE_APPROVER until Ky enrolls them. Exact paths
+ * are a Ky-confirmable choice recorded here.
+ */
+export const SIGNERS_PATH = ".a11y-allowed-signers";
+export const REVOCATIONS_PATH = ".a11y-revocations";
+/** Proof directory for evidence form (b), on the base ref (never PR head). */
+export const PROOF_DIR = ".a11y-proof";
 
-export const SECTION_7_PROCEDURES = Object.freeze([
-  "keyboard-only-pass",
-  "nvda-voiceover-spot-check",
-  "visual-media-timing-cognitive-spot-check",
-]);
+const SHA_HEX_RE = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/i;
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const NONCE_RE = /^[A-Za-z0-9_-]{8,128}$/;
+const MAX_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
+const CLOCK_SKEW_MS = 5 * 60 * 1000;
 
-export const SECTION_7_PROCEDURE_STEP_COUNTS = Object.freeze({
-  "keyboard-only-pass": 9,
-  "nvda-voiceover-spot-check": 8,
-  "visual-media-timing-cognitive-spot-check": 19,
-});
-
-const SECTION_7_ACTIVE_STEP_MINIMUMS = Object.freeze({
-  "keyboard-only-pass": 8,
-  "nvda-voiceover-spot-check": 7,
-  "visual-media-timing-cognitive-spot-check": 19,
-});
-
-export const GOVERNANCE_ACK_CHECKS = Object.freeze({
-  EXEMPT_CHANGE: "waiver-approval",
-  UI_DOWNGRADE: "ui-downgrade-approval",
-  CONFIG_DELETED: "config-deletion-approval",
-});
-
-export const REQUIRED_PROTECTED_SKILL_IDS = Object.freeze([
-  "qa-attention-detail",
-  "technical-evaluation-qa",
-  "bug-identification-reporting",
-]);
-
-const CANONICAL_RECORD_FIELDS = Object.freeze([
+const REQUIRED_RECORD_FIELDS = Object.freeze([
   "purpose",
   "repository",
   "pr",
@@ -70,2998 +53,834 @@ const CANONICAL_RECORD_FIELDS = Object.freeze([
   "expires_at",
   "nonce",
 ]);
-const CANONICAL_RECORD_FIELD_SET = new Set(CANONICAL_RECORD_FIELDS);
-const GOVERNANCE_ACK_CHECK_SET = new Set(Object.values(GOVERNANCE_ACK_CHECKS));
-const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const CHECK_RUN_NAME = "a11y-human-review";
-const SSHSIG_BEGIN = "-----BEGIN SSH SIGNATURE-----";
-const SSHSIG_END = "-----END SSH SIGNATURE-----";
-const A11Y_ARMOR_BEGIN = "-----BEGIN A11Y REVIEW SIGNATURE-----";
-const A11Y_ARMOR_END = "-----END A11Y REVIEW SIGNATURE-----";
-const HEX_SHA_RE = /^[0-9a-f]{40,64}$/i;
-const HEX_SHA256_RE = /^[0-9a-f]{64}$/i;
-const RFC3339_RE =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const MAX_SIGNATURE_ARMOR_BYTES = 64 * 1024;
-const MAX_INPUT_FILE_BYTES = 1024 * 1024;
-const ALLOWED_SSH_KEY_TYPES = new Set([
-  "ssh-ed25519",
-  "ecdsa-sha2-nistp256",
-  "ecdsa-sha2-nistp384",
-  "ecdsa-sha2-nistp521",
-  "ssh-rsa",
-  "sk-ssh-ed25519@openssh.com",
-  "sk-ecdsa-sha2-nistp256@openssh.com",
-]);
 
 /**
- * Check whether `candidateRealPath` lies inside `repoDir` (untrusted PR workspace).
- *
- * @param {string} realTarget
- * @param {string} repoDir
- * @returns {boolean}
+ * Canonical JSON: sorted top-level keys (byte order), compact separators,
+ * UTF-8. Signers must produce byte-identical output; anything else fails.
+ * @param {Record<string, unknown>} record
+ * @returns {string}
  */
-function isInsideRepoWorkspace(realTarget, repoDir) {
-  let realRepoDir;
-  try {
-    realRepoDir = fs.realpathSync(path.resolve(repoDir));
-  } catch {
-    realRepoDir = path.resolve(repoDir);
-  }
-  const rel = path.relative(realRepoDir, realTarget);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+export function canonicalizeRecord(record) {
+  const sorted = {};
+  for (const key of Object.keys(record).sort()) sorted[key] = record[key];
+  return JSON.stringify(sorted);
 }
 
 /**
- * Safely read a regular, non-symlink file using `O_NOFOLLOW` and `fstatSync`,
- * optionally enforcing exclusion from `repoDir`.
- *
- * @param {string} candidatePath
- * @param {{ label: string, repoDir?: string | null, allowMissing?: boolean, rejectInsideRepo?: boolean, maxBytes?: number }} opts
- * @returns {{ exists: boolean, path: string, content: string | null, error: string | null }}
+ * Parse CLI `--key value` / `--key=value` args.
+ * @param {string[]} argv
+ * @returns {Record<string, string>}
  */
-function readRegularFileSafe(
-  candidatePath,
-  {
-    label,
-    repoDir = null,
-    allowMissing = false,
-    rejectInsideRepo = false,
-    maxBytes = MAX_INPUT_FILE_BYTES,
-  },
-) {
-  if (typeof candidatePath !== "string" || candidatePath.trim() === "" || candidatePath.includes("\0")) {
-    return { exists: false, path: "", content: null, error: `Invalid ${label} path` };
-  }
-  const resolved = path.resolve(candidatePath);
-
-  try {
-    const stat = fs.lstatSync(resolved);
-    if (stat.isSymbolicLink()) {
-      return {
-        exists: false,
-        path: resolved,
-        content: null,
-        error: `Refusing symlinked ${label} at '${resolved}' (symlinks are untrusted)`,
-      };
-    }
-    if (!stat.isFile()) {
-      return {
-        exists: false,
-        path: resolved,
-        content: null,
-        error: `${label} at '${resolved}' must be a regular file`,
-      };
-    }
-  } catch (err) {
-    if (err?.code === "ENOENT" && allowMissing) {
-      return { exists: false, path: resolved, content: null, error: null };
-    }
-    return {
-      exists: false,
-      path: resolved,
-      content: null,
-      error: `${rejectInsideRepo ? "Pinned " : ""}${label} is missing or unreadable at '${resolved}'`,
-    };
-  }
-
-  let realTargetDir;
-  try {
-    const parentDir = path.dirname(resolved);
-    const parentStat = fs.lstatSync(parentDir);
-    if (parentStat.isSymbolicLink()) {
-      return {
-        exists: false,
-        path: resolved,
-        content: null,
-        error: `Refusing ${label} inside symlinked directory '${parentDir}'`,
-      };
-    }
-    realTargetDir = fs.realpathSync(parentDir);
-  } catch {
-    return {
-      exists: false,
-      path: resolved,
-      content: null,
-      error: `Unable to resolve parent directory for ${label} at '${resolved}'`,
-    };
-  }
-
-  if (rejectInsideRepo && repoDir !== undefined && repoDir !== null) {
-    const realTarget = path.join(realTargetDir, path.basename(resolved));
-    if (isInsideRepoWorkspace(realTarget, repoDir)) {
-      return {
-        exists: false,
-        path: resolved,
-        content: null,
-        error: `Refusing ${label} inside untrusted PR workspace '${repoDir}' (PR-branch keys are untrusted; use pinned main governance directory outside workspace)`,
-      };
-    }
-  }
-
-  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
-  let fd;
-  try {
-    fd = fs.openSync(resolved, flags);
-    const fstat = fs.fstatSync(fd);
-    if (!fstat.isFile()) {
-      return {
-        exists: false,
-        path: resolved,
-        content: null,
-        error: `Refusing non-regular ${label} at '${resolved}'`,
-      };
-    }
-    if (fstat.size > maxBytes) {
-      return {
-        exists: false,
-        path: resolved,
-        content: null,
-        error: `${label} at '${resolved}' exceeds maximum allowed size (${maxBytes} bytes)`,
-      };
-    }
-    const content = fs.readFileSync(fd, "utf8");
-    return { exists: true, path: resolved, content, error: null };
-  } catch (err) {
-    return {
-      exists: false,
-      path: resolved,
-      content: null,
-      error: `Refusing or unable to read ${label} at '${resolved}': ${err instanceof Error ? err.message : String(err)}`,
-    };
-  } finally {
-    if (fd !== undefined) {
-      fs.closeSync(fd);
-    }
-  }
-}
-
-/**
- * Verify `candidatePath` is NOT inside `repoDir` (untrusted PR workspace) and read it
- * as a non-symlink regular file using `O_NOFOLLOW`.
- *
- * @param {string} candidatePath
- * @param {{ label: string, repoDir?: string | null, allowMissing?: boolean }} opts
- * @returns {{ exists: boolean, path: string, content: string | null, error: string | null }}
- */
-function readPinnedGovernanceFile(candidatePath, { label, repoDir = null, allowMissing = false }) {
-  return readRegularFileSafe(candidatePath, {
-    label,
-    repoDir,
-    allowMissing,
-    rejectInsideRepo: true,
-  });
-}
-
-/**
- * Split an `allowed_signers` line into whitespace-separated tokens while preserving
- * quoted option strings.
- *
- * @param {string} line
- * @returns {string[] | null}
- */
-function tokenizeAllowedSignersLine(line) {
-  const tokens = [];
-  let cur = "";
-  let inQuotes = false;
-
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
-    if (ch === '"') {
-      inQuotes = !inQuotes;
-      cur += ch;
-    } else if (!inQuotes && /\s/.test(ch)) {
-      if (cur.length > 0) {
-        tokens.push(cur);
-        cur = "";
-      }
+export function parseCliArgs(argv) {
+  const parsed = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (!token.startsWith("--")) throw new Error(`Unexpected positional argument: ${token}`);
+    const eq = token.indexOf("=");
+    if (eq !== -1) {
+      const key = token.slice(2, eq);
+      if (!key) throw new Error("Invalid empty CLI flag key");
+      parsed[key] = token.slice(eq + 1);
     } else {
-      cur += ch;
+      const key = token.slice(2);
+      if (!key) throw new Error("Invalid empty CLI flag key");
+      if (i + 1 >= argv.length) throw new Error(`Missing value for --${key}`);
+      parsed[key] = argv[i + 1];
+      i += 1;
     }
   }
-  if (inQuotes) {
-    return null;
-  }
-  if (cur.length > 0) {
-    tokens.push(cur);
-  }
-  return tokens;
-}
-
-/**
- * Parse OpenSSH `allowed_signers` content into validated signer entries.
- * Fails closed (`entries.length === 0`) when empty, comments-only, or malformed.
- *
- * @param {string} content
- * @returns {{ entries: Array<{ principals: string[], keyType: string, keyBase64: string, namespaces: string[] | null }>, principals: Set<string>, error: string | null }}
- */
-function parseAllowedSigners(content) {
-  const entries = [];
-  const principals = new Set();
-  const lines = String(content).replace(/\r\n?/g, "\n").split("\n");
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const trimmed = lines[i].trim();
-    if (!trimmed || trimmed.startsWith("#")) {
-      continue;
-    }
-    const tokens = tokenizeAllowedSignersLine(trimmed);
-    if (!tokens || tokens.length < 3) {
-      return {
-        entries: [],
-        principals: new Set(),
-        error: `Malformed allowed_signers entry on line ${i + 1}: expected principal, key type, and public key`,
-      };
-    }
-
-    const rawPrincipals = tokens[0];
-    const linePrincipals = rawPrincipals
-      .split(",")
-      .map((p) => p.trim())
-      .filter(Boolean);
-    if (linePrincipals.length === 0 || linePrincipals.some((p) => /[*?]/.test(p))) {
-      return {
-        entries: [],
-        principals: new Set(),
-        error: `Invalid principal specification on allowed_signers line ${i + 1}`,
-      };
-    }
-
-    let keyTypeIdx = -1;
-    for (let j = 1; j < tokens.length - 1; j += 1) {
-      if (ALLOWED_SSH_KEY_TYPES.has(tokens[j])) {
-        keyTypeIdx = j;
-        break;
-      }
-    }
-    if (keyTypeIdx === -1 || keyTypeIdx + 1 >= tokens.length) {
-      return {
-        entries: [],
-        principals: new Set(),
-        error: `Unsupported or missing OpenSSH key type on allowed_signers line ${i + 1}`,
-      };
-    }
-
-    const keyType = tokens[keyTypeIdx];
-    const keyBase64 = tokens[keyTypeIdx + 1];
-    if (!/^[A-Za-z0-9+/]+=*$/.test(keyBase64) || Buffer.from(keyBase64, "base64").length < 16) {
-      return {
-        entries: [],
-        principals: new Set(),
-        error: `Malformed base64 public key on allowed_signers line ${i + 1}`,
-      };
-    }
-
-    const optionsStr = tokens.slice(1, keyTypeIdx).join(",");
-    let namespaces = null;
-    const nsMatch = /(?:^|,)namespaces=(?:"([^"]*)"|([^,\s]+))/i.exec(optionsStr);
-    if (nsMatch) {
-      const rawNs = nsMatch[1] ?? nsMatch[2] ?? "";
-      namespaces = rawNs
-        .split(",")
-        .map((n) => n.trim())
-        .filter(Boolean);
-      if (!namespaces.includes(A11Y_REVIEW_NAMESPACE)) {
-        continue;
-      }
-    }
-
-    for (const p of linePrincipals) {
-      principals.add(p);
-    }
-    entries.push({ principals: linePrincipals, keyType, keyBase64, namespaces });
-  }
-
-  if (entries.length === 0) {
-    return {
-      entries: [],
-      principals: new Set(),
-      error: `Pinned allowed_signers contains zero valid entries for namespace '${A11Y_REVIEW_NAMESPACE}' (OSA B1 key enrollment required)`,
-    };
-  }
-
-  return { entries, principals, error: null };
-}
-
-/**
- * Extract normalized role identity sets from a validated `roles.yml` document.
- *
- * @param {unknown} rolesDoc
- * @returns {{ ok: boolean, owner: string, approvers: Set<string>, coders: Set<string>, specAuthors: Set<string>, nonSelfApproval: boolean, error: string | null }}
- */
-function normalizeRolesPolicy(rolesDoc) {
-  if (!isPlainObject(rolesDoc)) {
-    return { ok: false, owner: "", approvers: new Set(), coders: new Set(), specAuthors: new Set(), nonSelfApproval: false, error: "Pinned roles.yml root must be a YAML mapping" };
-  }
-  const owner = typeof rolesDoc.owner === "string" ? rolesDoc.owner.trim() : "";
-  if (!owner || /[*?]/.test(owner)) {
-    return { ok: false, owner: "", approvers: new Set(), coders: new Set(), specAuthors: new Set(), nonSelfApproval: false, error: "Pinned roles.yml requires a non-empty exact owner" };
-  }
-  const roles = rolesDoc.roles;
-  if (!isPlainObject(roles)) {
-    return { ok: false, owner: "", approvers: new Set(), coders: new Set(), specAuthors: new Set(), nonSelfApproval: false, error: "Pinned roles.yml requires a 'roles' mapping" };
-  }
-
-  const readIdentities = (roleName, required) => {
-    const entry = roles[roleName];
-    if (entry === undefined) {
-      if (required) {
-        throw new Error(`Pinned roles.yml missing required role '${roleName}'`);
-      }
-      return new Set();
-    }
-    if (!isPlainObject(entry) || !Array.isArray(entry.identities) || entry.identities.length === 0) {
-      throw new Error(`Pinned roles.yml role '${roleName}.identities' must be a non-empty list`);
-    }
-    const set = new Set();
-    for (const id of entry.identities) {
-      if (typeof id !== "string" || !id.trim() || /[*?]/.test(id)) {
-        throw new Error(`Pinned roles.yml role '${roleName}' must list exact non-wildcard identities`);
-      }
-      set.add(id.trim().toLowerCase());
-    }
-    return set;
-  };
-
-  try {
-    const approvers = readIdentities("approver", true);
-    const coders = readIdentities("coder", false);
-    const specAuthors = readIdentities("spec-author", false);
-    const nonSelfApproval =
-      rolesDoc.non_self_approval === true ||
-      roles.approver?.non_self_approval === true;
-    return { ok: true, owner: owner.toLowerCase(), approvers, coders, specAuthors, nonSelfApproval, error: null };
-  } catch (err) {
-    return {
-      ok: false,
-      owner: "",
-      approvers: new Set(),
-      coders: new Set(),
-      specAuthors: new Set(),
-      nonSelfApproval: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
-}
-
-/**
- * Load pinned trust root (`allowed_signers`, optional `revoked_keys`, optional `roles.yml`,
- * optional `delegations.yml`) strictly from outside the untrusted PR workspace.
- *
- * @param {Record<string, unknown>} options
- * @param {string | null} repoDir
- */
-function loadPinnedTrustRoot(options, repoDir) {
-  const gateDir = typeof options.gateDir === "string" && options.gateDir.trim()
-    ? options.gateDir.trim()
-    : null;
-  const allowedSignersPath =
-    typeof options.allowedSignersPath === "string" && options.allowedSignersPath.trim()
-      ? options.allowedSignersPath.trim()
-      : gateDir
-        ? path.join(gateDir, "allowed_signers")
-        : null;
-
-  if (!allowedSignersPath) {
-    return {
-      ok: false,
-      error:
-        "No pinned allowed_signers file configured outside PR workspace (PR-branch keys are untrusted; B1 key pinning on KyPython/ai-governance main is required).",
-    };
-  }
-
-  if (gateDir) {
-    try {
-      const resolvedGateDir = path.resolve(gateDir);
-      const gateStat = fs.lstatSync(resolvedGateDir);
-      if (gateStat.isSymbolicLink() || !gateStat.isDirectory()) {
-        return {
-          ok: false,
-          error: `Pinned governance directory '${gateDir}' must be a non-symlink directory`,
-        };
-      }
-      if (repoDir !== undefined && repoDir !== null) {
-        const realGateDir = fs.realpathSync(resolvedGateDir);
-        if (isInsideRepoWorkspace(realGateDir, repoDir)) {
-          return {
-            ok: false,
-            error: `Refusing governance directory inside untrusted PR workspace '${repoDir}'`,
-          };
-        }
-      }
-    } catch {
-      return {
-        ok: false,
-        error: `Pinned governance directory '${gateDir}' does not exist or is unreadable`,
-      };
-    }
-  }
-
-  const signersFile = readPinnedGovernanceFile(allowedSignersPath, {
-    label: "allowed_signers",
-    repoDir,
-    allowMissing: false,
-  });
-  if (!signersFile.exists || signersFile.error) {
-    return { ok: false, error: signersFile.error || "Pinned allowed_signers unavailable" };
-  }
-
-  const parsedSigners = parseAllowedSigners(signersFile.content);
-  if (parsedSigners.error || parsedSigners.entries.length === 0) {
-    return { ok: false, error: parsedSigners.error || "Pinned allowed_signers has no valid entries" };
-  }
-
-  // Optional revoked_keys (OpenSSH key revocation file or KRL)
-  const explicitRevokedPath =
-    typeof options.revokedKeysPath === "string" && options.revokedKeysPath.trim()
-      ? options.revokedKeysPath.trim()
-      : null;
-  const candidateRevokedPath =
-    explicitRevokedPath ?? (gateDir ? path.join(gateDir, "revoked_keys") : null);
-
-  let revokedKeysPath = null;
-  let hasActiveRevokedKeys = false;
-  if (candidateRevokedPath) {
-    const revFile = readPinnedGovernanceFile(candidateRevokedPath, {
-      label: "revoked_keys",
-      repoDir,
-      allowMissing: !explicitRevokedPath,
-    });
-    if (revFile.error) {
-      return { ok: false, error: revFile.error };
-    }
-    if (revFile.exists) {
-      revokedKeysPath = revFile.path;
-      hasActiveRevokedKeys = revFile.content
-        .replace(/\r\n?/g, "\n")
-        .split("\n")
-        .some((line) => {
-          const t = line.trim();
-          return Boolean(t) && !t.startsWith("#");
-        });
-    }
-  }
-
-  // Optional pinned roles.yml
-  const explicitRolesPath =
-    typeof options.rolesPath === "string" && options.rolesPath.trim()
-      ? options.rolesPath.trim()
-      : null;
-  const candidateRolesPath =
-    explicitRolesPath ?? (gateDir ? path.join(gateDir, "roles.yml") : null);
-  let rolesDoc = null;
-  let rolesPolicy = null;
-  if (candidateRolesPath) {
-    const rolesFile = readPinnedGovernanceFile(candidateRolesPath, {
-      label: "roles.yml",
-      repoDir,
-      allowMissing: !explicitRolesPath,
-    });
-    if (rolesFile.error) {
-      return { ok: false, error: rolesFile.error };
-    }
-    if (rolesFile.exists) {
-      try {
-        rolesDoc = parseYaml(rolesFile.content);
-      } catch (err) {
-        return {
-          ok: false,
-          error: `Pinned roles.yml is invalid YAML: ${err instanceof Error ? err.message : String(err)}`,
-        };
-      }
-      rolesPolicy = normalizeRolesPolicy(rolesDoc);
-      if (!rolesPolicy.ok) {
-        return { ok: false, error: rolesPolicy.error };
-      }
-    }
-  }
-
-  // Optional pinned delegations.yml (validates SAD file custody; never grants §7 approver authority)
-  const explicitDelegationsPath =
-    typeof options.delegationsPath === "string" && options.delegationsPath.trim()
-      ? options.delegationsPath.trim()
-      : null;
-  const candidateDelegationsPath =
-    explicitDelegationsPath ?? (gateDir ? path.join(gateDir, "delegations.yml") : null);
-  let delegationsDoc = null;
-  if (candidateDelegationsPath) {
-    const delFile = readPinnedGovernanceFile(candidateDelegationsPath, {
-      label: "delegations.yml",
-      repoDir,
-      allowMissing: !explicitDelegationsPath,
-    });
-    if (delFile.error) {
-      return { ok: false, error: delFile.error };
-    }
-    if (delFile.exists) {
-      try {
-        delegationsDoc = parseYaml(delFile.content);
-      } catch (err) {
-        return {
-          ok: false,
-          error: `Pinned delegations.yml is invalid YAML: ${err instanceof Error ? err.message : String(err)}`,
-        };
-      }
-    }
-  }
-
-  return {
-    ok: true,
-    allowedSignersPath: signersFile.path,
-    signers: parsedSigners,
-    revokedKeysPath: hasActiveRevokedKeys ? revokedKeysPath : null,
-    rolesDoc,
-    rolesPolicy,
-    delegationsDoc,
-    error: null,
-  };
-}
-
-/**
- * Check whether `value` is a non-null plain object.
- * @param {unknown} value
- * @returns {value is Record<string, unknown>}
- */
-function isPlainObject(value) {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-/**
- * Assert no prototype-pollution own properties exist on an object.
- * @param {Record<string, unknown>} obj
- * @param {string} label
- */
-function assertNoForbiddenKeys(obj, label) {
-  for (const key of Object.getOwnPropertyNames(obj)) {
-    if (FORBIDDEN_KEYS.has(key)) {
-      throw new TypeError(`${label} contains forbidden key '${key}'`);
-    }
-  }
-}
-
-/**
- * Recursively normalize a JSON-compatible value with sorted object keys matching
- * `json.dumps(..., sort_keys=True, separators=(",", ":"))` (`OSA-1.2`).
- *
- * @param {unknown} value
- * @returns {unknown}
- */
-function canonicalizeJsonValue(value) {
-  if (value === null) return null;
-  if (typeof value === "boolean" || typeof value === "string") return value;
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) {
-      throw new TypeError("Canonical JSON cannot serialize non-finite numbers");
-    }
-    return Object.is(value, -0) ? 0 : value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeJsonValue(item));
-  }
-  if (isPlainObject(value)) {
-    assertNoForbiddenKeys(value, "canonicalJson");
-    const sorted = {};
-    const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    for (const key of keys) {
-      const prop = value[key];
-      if (prop === undefined) {
-        throw new TypeError(`Canonical JSON object key '${key}' must not be undefined`);
-      }
-      sorted[key] = canonicalizeJsonValue(prop);
-    }
-    return sorted;
-  }
-  throw new TypeError(`Unsupported value type '${typeof value}' for canonical JSON`);
-}
-
-/**
- * Serialize a value as compact canonical JSON (sorted keys, UTF-8, no trailing newline).
- *
- * @param {unknown} value
- * @returns {string}
- */
-export function canonicalJson(value) {
-  return JSON.stringify(canonicalizeJsonValue(value));
-}
-
-/**
- * Normalize a repository-relative path with forward slashes and no leading `./`.
- * @param {string} relPath
- * @returns {string}
- */
-function normalizeRepoPath(relPath) {
-  return String(relPath).replace(/\\/g, "/").replace(/^\.\//, "");
-}
-
-/**
- * Determine classification state (either from git `repoDir` against `origin/<base_ref>`
- * or explicit caller classification inputs).
- *
- * @param {Record<string, unknown>} options
- */
-function resolveClassificationState(options) {
-  const {
-    repoDir = undefined,
-    baseRef = "main",
-    headRef = "HEAD",
-    mode = undefined,
-    baseMode = undefined,
-    changedFiles = undefined,
-    exemptChanged = undefined,
-    uiDowngrade = undefined,
-    configDeleted = undefined,
-  } = options;
-
-  if (repoDir !== undefined && repoDir !== null) {
-    const cls = classifyRepository({ repoDir, baseRef, headRef });
-    const hasExplicitChangedFiles = Object.hasOwn(options, "changedFiles") && changedFiles !== undefined;
-    const validExplicitArray = Array.isArray(changedFiles);
-    const rawChangedFiles = hasExplicitChangedFiles ? changedFiles : cls.changedFiles;
-    const normalizedChanged = hasExplicitChangedFiles
-      ? validExplicitArray
-        ? changedFiles.filter((f) => typeof f === "string").map(normalizeRepoPath)
-        : []
-      : cls.changedFiles;
-    const changedFilesKnown = hasExplicitChangedFiles ? validExplicitArray : true;
-    const exemptStatus = assessExemptFileChange({
-      changedFiles: normalizedChanged,
-      exemptChanged: exemptChanged !== undefined ? exemptChanged : cls.reasons?.includes("exempt-file-changed"),
-    });
-    const isDeleted =
-      Boolean(configDeleted) ||
-      (cls.baseMode !== "absent" &&
-        cls.mode === "undeclared" &&
-        normalizedChanged.includes(".a11y.yml"));
-    const isDowngrade =
-      Boolean(uiDowngrade) || cls.reasons?.includes("ui-downgrade") || (cls.baseMode === "ui:true" && cls.mode === "ui:false");
-    const reasons = new Set(cls.reasons ?? []);
-    if (isDeleted) reasons.add("a11y-config-deleted");
-    if (exemptStatus.exemptFileChanged) reasons.add("exempt-file-changed");
-    if (isDowngrade) reasons.add("ui-downgrade");
-
-    return {
-      mode: cls.mode,
-      valid: cls.valid,
-      baseMode: cls.baseMode,
-      headConfig: Object.hasOwn(options, "config") && options.config !== undefined ? options.config : (cls.config ?? null),
-      changedFiles: normalizedChanged,
-      rawChangedFiles,
-      changedFilesKnown,
-      invalidChangedFiles: hasExplicitChangedFiles && !validExplicitArray,
-      addedFiles: cls.addedFiles ?? [],
-      headCommit: cls.headCommit,
-      baseCommit: cls.baseCommit,
-      exemptChanged: exemptStatus.exemptFileChanged,
-      isUiDowngrade: isDowngrade,
-      isConfigDeleted: isDeleted,
-      classificationErrors: cls.errors ?? [],
-      reasons: [...reasons],
-    };
-  }
-
-  const normalizedMode = typeof mode === "string" ? mode.trim().toLowerCase() : "undeclared";
-  const normalizedBaseMode = typeof baseMode === "string" ? baseMode.trim().toLowerCase() : "absent";
-  const hasExplicitChangedFiles =
-    Object.hasOwn(options, "changedFiles") && changedFiles !== undefined && changedFiles !== null;
-  const validExplicitArray = Array.isArray(changedFiles);
-  const rawChangedFiles = hasExplicitChangedFiles ? changedFiles : null;
-  const normalizedChanged = validExplicitArray
-    ? changedFiles.filter((f) => typeof f === "string").map(normalizeRepoPath)
-    : null;
-  const exemptStatus = assessExemptFileChange({
-    changedFiles: normalizedChanged,
-    exemptChanged,
-  });
-  const isDowngrade =
-    Boolean(uiDowngrade) || (normalizedBaseMode === "ui:true" && normalizedMode === "ui:false");
-  const isDeleted =
-    Boolean(configDeleted) ||
-    (normalizedBaseMode !== "absent" &&
-      normalizedMode === "undeclared" &&
-      Boolean(normalizedChanged?.includes(".a11y.yml")));
-
-  const reasons = [];
-  if (normalizedMode === "undeclared") reasons.push("undeclared-config");
-  if (isDeleted) reasons.push("a11y-config-deleted");
-  if (exemptStatus.exemptFileChanged) reasons.push("exempt-file-changed");
-  if (isDowngrade) reasons.push("ui-downgrade");
-
-  return {
-    mode: normalizedMode,
-    valid: normalizedMode === "ui:true" || normalizedMode === "ui:false",
-    baseMode: normalizedBaseMode,
-    headConfig: Object.hasOwn(options, "config") && options.config !== undefined ? options.config : null,
-    changedFiles: normalizedChanged ?? [],
-    rawChangedFiles,
-    changedFilesKnown: validExplicitArray,
-    invalidChangedFiles: hasExplicitChangedFiles && !validExplicitArray,
-    addedFiles: [],
-    headCommit: null,
-    baseCommit: null,
-    exemptChanged: exemptStatus.exemptFileChanged,
-    isUiDowngrade: isDowngrade,
-    isConfigDeleted: isDeleted,
-    classificationErrors: normalizedMode === "undeclared" ? ["undeclared .a11y.yml configuration"] : [],
-    reasons,
-  };
-}
-
-/**
- * Resolve `U-2` UI-change detection via explicit `uiChanged`, `uiChangeResult`,
- * injected `uiChangeDetector`, or the default `evaluateUiChangeFilter` when
- * `changedFiles` status is known (preserving fail-closed behavior when omitted).
- *
- * @param {Record<string, unknown>} options
- * @param {ReturnType<typeof resolveClassificationState>} cls
- * @returns {{ known: boolean, invalidInput?: boolean, uiChanged: boolean | undefined, matchedFiles: string[], error: string | null }}
- */
-function resolveUiChangeSignal(options, cls) {
-  const { uiChanged = undefined, uiChangeResult = undefined, uiChangeDetector = undefined } = options;
-
-  if (typeof uiChanged === "boolean") {
-    return { known: true, uiChanged, matchedFiles: [], error: null };
-  }
-  if (uiChanged !== undefined) {
-    return {
-      known: false,
-      invalidInput: true,
-      uiChanged: undefined,
-      matchedFiles: [],
-      error: "uiChanged must be a boolean when provided",
-    };
-  }
-
-  if (uiChangeResult !== undefined && uiChangeResult !== null) {
-    if (!isPlainObject(uiChangeResult) || typeof uiChangeResult.uiChanged !== "boolean") {
-      return {
-        known: false,
-        invalidInput: true,
-        uiChanged: undefined,
-        matchedFiles: [],
-        error: "uiChangeResult must be an object with boolean 'uiChanged'",
-      };
-    }
-    assertNoForbiddenKeys(uiChangeResult, "uiChangeResult");
-    const matchedFiles = Array.isArray(uiChangeResult.matchedFiles)
-      ? uiChangeResult.matchedFiles.map(String)
-      : [];
-    return { known: true, uiChanged: uiChangeResult.uiChanged, matchedFiles, error: null };
-  }
-
-  if (typeof uiChangeDetector === "function") {
-    try {
-      const detected = uiChangeDetector({
-        changedFiles: cls.changedFiles,
-        mode: cls.mode,
-        baseMode: cls.baseMode,
-      });
-      if (typeof detected === "boolean") {
-        return { known: true, uiChanged: detected, matchedFiles: [], error: null };
-      }
-      if (isPlainObject(detected) && typeof detected.uiChanged === "boolean") {
-        assertNoForbiddenKeys(detected, "uiChangeDetector result");
-        const matchedFiles = Array.isArray(detected.matchedFiles)
-          ? detected.matchedFiles.map(String)
-          : [];
-        return { known: true, uiChanged: detected.uiChanged, matchedFiles, error: null };
-      }
-      return {
-        known: false,
-        invalidInput: true,
-        uiChanged: undefined,
-        matchedFiles: [],
-        error: "uiChangeDetector returned invalid result (expected boolean or { uiChanged: boolean })",
-      };
-    } catch (err) {
-      return {
-        known: false,
-        invalidInput: true,
-        uiChanged: undefined,
-        matchedFiles: [],
-        error: `uiChangeDetector failed: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-  }
-
-  if (cls.invalidChangedFiles) {
-    return {
-      known: false,
-      invalidInput: true,
-      uiChanged: undefined,
-      matchedFiles: [],
-      error: "changedFiles must be an array of repository-relative file strings",
-    };
-  }
-
-  if (!cls.changedFilesKnown) {
-    return {
-      known: false,
-      invalidInput: false,
-      uiChanged: undefined,
-      matchedFiles: [],
-      error:
-        cls.mode === "ui:false"
-          ? "Changed files status is unknown for ui:false evaluation (pass repoDir, changedFiles, uiChanged, or uiChangeResult)"
-          : "UI-change filter result omitted for ui:true repository (pass repoDir, changedFiles, uiChanged, uiChangeResult, or uiChangeDetector)",
-    };
-  }
-
-  const filterRes = evaluateUiChangeFilter({
-    changedFiles: cls.rawChangedFiles,
-    mode: cls.mode === "ui:false" ? "ui:false" : "ui:true",
-    config: cls.headConfig,
-    urls: options.urls ?? null,
-    uiPaths: options.uiPaths ?? null,
-    extraGlobs: options.extraGlobs ?? null,
-  });
-
-  if (!filterRes.ok || filterRes.unknown === true) {
-    return {
-      known: false,
-      invalidInput: true,
-      uiChanged: undefined,
-      matchedFiles: [],
-      error: filterRes.error || "UI-change filter failed closed",
-    };
-  }
-
-  if (cls.mode === "ui:false") {
-    const driftHits = detectWebServingDrift(cls.changedFiles);
-    const matchedFiles = [...new Set([...driftHits, ...filterRes.matchedFiles])];
-    return {
-      known: true,
-      uiChanged: matchedFiles.length > 0,
-      matchedFiles,
-      error: null,
-    };
-  }
-
-  return {
-    known: true,
-    uiChanged: filterRes.uiChanged,
-    matchedFiles: filterRes.matchedFiles,
-    error: null,
-  };
-}
-
-/**
- * Determine required manual verification / governance acknowledgement IDs from trigger reasons.
- * @param {{ uiChanged: boolean | undefined, exemptChanged: boolean, isUiDowngrade: boolean, isConfigDeleted: boolean, customRequiredChecks?: string[] }} params
- * @returns {string[]}
- */
-function computeRequiredChecks({
-  uiChanged,
-  exemptChanged,
-  isUiDowngrade,
-  isConfigDeleted,
-  customRequiredChecks,
-}) {
-  if (Array.isArray(customRequiredChecks) && customRequiredChecks.length > 0) {
-    return [...customRequiredChecks];
-  }
-  const required = [];
-  if (uiChanged !== false) {
-    required.push(...SECTION_7_PROCEDURES);
-  }
-  if (exemptChanged) {
-    required.push(GOVERNANCE_ACK_CHECKS.EXEMPT_CHANGE);
-  }
-  if (isUiDowngrade) {
-    required.push(GOVERNANCE_ACK_CHECKS.UI_DOWNGRADE);
-  }
-  if (isConfigDeleted) {
-    required.push(GOVERNANCE_ACK_CHECKS.CONFIG_DELETED);
-  }
-  return required;
-}
-
-/**
- * Recursively verify no prototype-pollution own properties exist inside parsed values.
- * @param {unknown} value
- * @param {string} label
- */
-function assertNoForbiddenKeysDeep(value, label) {
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      assertNoForbiddenKeysDeep(item, label);
-    }
-    return;
-  }
-  if (value !== null && typeof value === "object") {
-    assertNoForbiddenKeys(value, label);
-    for (const key of Object.keys(value)) {
-      assertNoForbiddenKeysDeep(value[key], label);
-    }
-  }
-}
-
-/**
- * Parse JSON text fail-closed, rejecting `__proto__`, `constructor`, and `prototype` keys.
- * @param {string} raw
- * @param {string} label
- * @returns {unknown}
- */
-function parseSafeJson(raw, label = "JSON") {
-  if (typeof raw !== "string" || raw.trim() === "") {
-    throw new SyntaxError(`${label} must be a non-empty JSON string`);
-  }
-  const parsed = JSON.parse(raw, (key, val) => {
-    if (FORBIDDEN_KEYS.has(key)) {
-      throw new SyntaxError(`${label} contains forbidden key '${key}'`);
-    }
-    return val;
-  });
-  assertNoForbiddenKeysDeep(parsed, label);
   return parsed;
 }
 
 /**
- * Validate a real Gregorian UTC calendar date.
- * @param {number} year
- * @param {number} month
- * @param {number} day
+ * Run git in the evidence repo. Throws on failure (fail closed by caller).
+ * Large outputs are allowed: a padded config must never become "absent".
+ * @param {string} repoDir
+ * @param {string[]} args
+ * @returns {string}
+ */
+export function runEvidenceGit(repoDir, args) {
+  return execFileSync("git", ["-C", repoDir, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 30000,
+    maxBuffer: 64 * 1024 * 1024,
+  }).trim();
+}
+
+/**
+ * Raw-byte variant for artifacts whose digest must cover stored bytes exactly
+ * (binary evidence must not pass through UTF-8 decoding or trimming).
+ * @param {string} repoDir
+ * @param {string[]} args
+ * @returns {Buffer}
+ */
+export function runEvidenceGitRaw(repoDir, args) {
+  return execFileSync("git", ["-C", repoDir, ...args], {
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 30000,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+}
+
+/** SSH string framing helpers (PROTOCOL.sshsig / RFC 4251 §5). */
+function sshString(buf) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(buf.length);
+  return Buffer.concat([len, buf]);
+}
+
+function readSshString(buf, offset) {
+  if (offset + 4 > buf.length) throw new Error("SSH string overruns buffer");
+  const len = buf.readUInt32BE(offset);
+  const start = offset + 4;
+  if (start + len > buf.length) throw new Error("SSH string overruns buffer");
+  return { value: buf.subarray(start, start + len), next: start + len };
+}
+
+/**
+ * Parse an SSHSIG armor block into its envelope fields.
+ * @param {string} armor
+ * @returns {{ publicKey: Buffer, namespace: string, hashAlg: string, signature: Buffer }}
+ */
+export function parseSshSignature(armor) {
+  const lines = String(armor).split(/\r?\n/);
+  const begin = lines.findIndex((l) => l.trim() === "-----BEGIN SSH SIGNATURE-----");
+  const end = lines.findIndex((l) => l.trim() === "-----END SSH SIGNATURE-----");
+  if (begin === -1 || end === -1 || end <= begin + 1) {
+    throw new Error("SSHSIG armor block is missing or empty");
+  }
+  const b64 = lines
+    .slice(begin + 1, end)
+    .filter((l) => !l.includes(":") && l.trim() !== "")
+    .join("");
+  let blob;
+  try {
+    blob = Buffer.from(b64, "base64");
+  } catch {
+    throw new Error("SSHSIG armor is not valid base64");
+  }
+  if (blob.length === 0) throw new Error("SSHSIG armor decodes to empty");
+  // Blob layout: raw byte[6] magic (no length prefix), then version + strings.
+  if (blob.length < 10 || blob.subarray(0, 6).toString("utf8") !== "SSHSIG") {
+    throw new Error("SSHSIG magic mismatch");
+  }
+  let off = 6;
+  if (blob.readUInt32BE(off) !== 1) {
+    throw new Error("SSHSIG version must be 1");
+  }
+  off += 4;
+  let part = readSshString(blob, off);
+  const publicKey = Buffer.from(part.value);
+  off = part.next;
+  part = readSshString(blob, off);
+  const namespace = part.value.toString("utf8");
+  off = part.next;
+  part = readSshString(blob, off);
+  off = part.next; // reserved, ignored
+  part = readSshString(blob, off);
+  const hashAlg = part.value.toString("utf8");
+  off = part.next;
+  part = readSshString(blob, off);
+  // The signature field is a nested blob: string algorithm name +
+  // string signature bytes (PROTOCOL.sshsig §3.2).
+  const inner = part.value;
+  const algPart = readSshString(inner, 0);
+  if (algPart.value.toString("utf8") !== "ssh-ed25519") {
+    throw new Error("SSHSIG signature algorithm is not ssh-ed25519");
+  }
+  const sigPart = readSshString(inner, algPart.next);
+  if (sigPart.value.length !== 64 || sigPart.next !== inner.length) {
+    throw new Error("SSHSIG signature bytes are malformed");
+  }
+  return {
+    publicKey,
+    namespace,
+    hashAlg,
+    signature: Buffer.from(sigPart.value),
+  };
+}
+
+/**
+ * Rebuild the exact bytes an SSHSIG signature covers (PROTOCOL.sshsig §3):
+ * raw magic, then namespace / reserved / hash-algorithm strings and H(message).
+ * Note: no version and no public key in the signed data (those live in the §2 blob only).
+ * @param {string} namespace
+ * @param {string} canonicalMessage already-canonicalized record JSON
+ * @returns {Buffer}
+ */
+export function buildSshsigSignedMessage(namespace, canonicalMessage) {
+  const digest = crypto.createHash("sha512").update(canonicalMessage, "utf8").digest();
+  return Buffer.concat([
+    Buffer.from("SSHSIG", "utf8"),
+    sshString(Buffer.from(namespace, "utf8")),
+    sshString(Buffer.alloc(0)),
+    sshString(Buffer.from("sha512", "utf8")),
+    sshString(digest),
+  ]);
+}
+
+/**
+ * Extract the raw 32-byte Ed25519 key from an OpenSSH public-key blob.
+ * @param {Buffer} publicKey
+ * @returns {Buffer}
+ */
+export function extractEd25519Raw(publicKey) {
+  let off = 0;
+  let part = readSshString(publicKey, off);
+  if (part.value.toString("utf8") !== "ssh-ed25519") {
+    throw new Error("allowed_signers key is not ssh-ed25519");
+  }
+  off = part.next;
+  part = readSshString(publicKey, off);
+  if (part.value.length !== 32 || part.next !== publicKey.length) {
+    throw new Error("ssh-ed25519 public key blob is malformed");
+  }
+  return Buffer.from(part.value);
+}
+
+/** SPKI DER prefix for Ed25519 (RFC 8410) so node:crypto can import raw keys. */
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+/**
+ * Verify one SSHSIG against one raw key. Returns false (never throws) when
+ * the envelope, namespace, hash, or signature does not check out.
+ * @param {string} armor
+ * @param {Buffer} rawKey 32-byte Ed25519 public key
+ * @param {string} canonicalMessage
  * @returns {boolean}
  */
-function isRealCalendarDate(year, month, day) {
-  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) {
+export function verifySshsig(armor, rawKey, canonicalMessage) {
+  try {
+    if (!Buffer.isBuffer(rawKey) || rawKey.length !== 32) return false;
+    const env = parseSshSignature(armor);
+    if (env.namespace !== HUMAN_REVIEW_NAMESPACE) return false;
+    if (env.hashAlg !== "sha512") return false;
+    const presented = extractEd25519Raw(env.publicKey);
+    if (!presented.equals(rawKey)) return false;
+    const publicKey = crypto.createPublicKey({
+      key: Buffer.concat([ED25519_SPKI_PREFIX, rawKey]),
+      format: "der",
+      type: "spki",
+    });
+    const signed = buildSshsigSignedMessage(env.namespace, canonicalMessage);
+    return crypto.verify(null, signed, publicKey, env.signature);
+  } catch {
     return false;
   }
-  if (month < 1 || month > 12 || day < 1 || day > 31) {
-    return false;
-  }
-  const d = new Date(Date.UTC(year, month - 1, day));
-  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
 }
 
 /**
- * Parse strict RFC3339 timestamp with explicit timezone (`Z` or `±HH:MM`).
- * Rejects bare dates, calendar rollovers, and whitespace padding.
- *
- * @param {unknown} rawTs
- * @param {string} fieldName
- * @returns {{ iso: string, epochMs: number }}
+ * Parse an allowed_signers file (public keys only). Requires the
+ * `namespaces=` option pinning our namespace (OSA-2.2); keys without it are
+ * not eligible and are reported, never used.
+ * @param {string} text
+ * @returns {{ eligible: { principals: string, rawKey: Buffer }[], ineligible: number }}
  */
-function parseStrictRfc3339(rawTs, fieldName) {
-  if (typeof rawTs !== "string") {
-    throw new TypeError(`${fieldName} must be an RFC3339 timestamp string with timezone`);
-  }
-  if (rawTs !== rawTs.trim() || rawTs.length === 0) {
-    throw new TypeError(`${fieldName} must be a trimmed RFC3339 timestamp`);
-  }
-  const match = RFC3339_RE.exec(rawTs);
-  if (!match) {
-    throw new TypeError(`${fieldName} '${rawTs}' must be RFC3339 with explicit timezone`);
-  }
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const hour = Number(match[4]);
-  const minute = Number(match[5]);
-  const second = Number(match[6]);
-  const frac = match[7] ?? "";
-  const tzToken = match[8];
-
-  if (!isRealCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) {
-    throw new TypeError(`${fieldName} '${rawTs}' contains invalid calendar date or time`);
-  }
-
-  let offsetMinutes = 0;
-  if (tzToken !== "Z") {
-    const sign = match[9] === "-" ? -1 : 1;
-    const tzH = Number(match[10]);
-    const tzM = Number(match[11]);
-    if (tzH > 23 || tzM > 59) {
-      throw new TypeError(`${fieldName} '${rawTs}' has invalid timezone offset`);
+export function parseAllowedSigners(text) {
+  const eligible = [];
+  let ineligible = 0;
+  for (const rawLine of String(text).split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const parts = line.split(/\s+/);
+    if (parts.length < 3) {
+      ineligible += 1;
+      continue;
     }
-    offsetMinutes = sign * (tzH * 60 + tzM);
+    const [principals, second, ...rest] = parts;
+    let options = "";
+    let keyType;
+    let keyB64;
+    if (second.includes("=")) {
+      options = second;
+      [keyType, keyB64] = rest;
+    } else {
+      [keyType, keyB64] = [second, ...rest];
+    }
+    if (keyType !== "ssh-ed25519" || !keyB64) {
+      ineligible += 1;
+      continue;
+    }
+    const nsMatch = options.match(/(?:^|,)namespaces="([^"]*)"/);
+    const namespaces = nsMatch ? nsMatch[1].split(",") : [];
+    if (!namespaces.includes(HUMAN_REVIEW_NAMESPACE)) {
+      ineligible += 1;
+      continue;
+    }
+    // OSA-3.2: the pinned file must contain an entry for the owner identity.
+    // A namespaced key enrolled for any other principal is not eligible here.
+    const ownerListed = String(principals)
+      .split(",")
+      .map((p) => p.trim().toLowerCase())
+      .some((p) => p === "*" || p === OWNER_LOGIN.toLowerCase());
+    if (!ownerListed) {
+      ineligible += 1;
+      continue;
+    }
+    let blob;
+    try {
+      blob = Buffer.from(keyB64, "base64");
+      extractEd25519Raw(blob);
+    } catch {
+      ineligible += 1;
+      continue;
+    }
+    const rawKey = extractEd25519Raw(blob);
+    eligible.push({ principals, rawKey });
   }
-
-  const millis = Number(frac.padEnd(3, "0").slice(0, 3));
-  const epochMs = Date.UTC(year, month - 1, day, hour, minute, second, millis) - offsetMinutes * 60_000;
-  return { iso: rawTs, epochMs };
+  return { eligible, ineligible };
 }
 
 /**
- * Resolve `now` input into epoch milliseconds.
- * @param {Date | string | number | undefined} now
- * @returns {number}
+ * Parse a revocation list (OSA-5.1): revoked keys as bare base64 or
+ * `ssh-ed25519 <base64>`; revoked decision nonces as bare nonce tokens.
+ * Unknown lines are ignored (never fail closed here; an unparseable entry
+ * cannot match, and key parsing already fails closed elsewhere).
+ * @param {string} text
+ * @returns {{ keys: Set<string>, nonces: Set<string> }}
  */
-function resolveNowMs(now) {
-  if (now === undefined || now === null) {
-    return Date.now();
-  }
-  if (now instanceof Date) {
-    const ms = now.getTime();
-    if (!Number.isFinite(ms)) {
-      throw new TypeError("now must be a valid Date");
+export function parseRevocations(text) {
+  const keys = new Set();
+  const nonces = new Set();
+  for (const rawLine of String(text).split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const candidate = extractKeyBody(line.split(/\s+/));
+    if (candidate !== null) {
+      keys.add(candidate);
+      continue;
     }
-    return ms;
+    if (NONCE_RE.test(line)) nonces.add(line);
   }
-  if (typeof now === "number") {
-    if (!Number.isFinite(now)) {
-      throw new TypeError("now must be a finite epoch millisecond timestamp");
-    }
-    return now;
-  }
-  if (typeof now === "string") {
-    return parseStrictRfc3339(now, "now").epochMs;
-  }
-  throw new TypeError("now must be a Date, RFC3339 timestamp string, or finite epoch ms");
+  return { keys, nonces };
 }
 
 /**
- * Normalize a positive integer PR number from number or numeric string.
- * @param {unknown} rawPr
- * @returns {number | null}
+ * Extract the single fenced record + armor from a review body. Zero or
+ * multiple candidates of either kind is ambiguous and rejected.
+ * @param {string} body
+ * @returns {{ recordText: string, armor: string }}
  */
-function normalizePositiveInt(rawPr) {
-  if (typeof rawPr === "number") {
-    return Number.isInteger(rawPr) && rawPr > 0 ? rawPr : null;
+export function extractProofBlocks(body) {
+  const text = String(body);
+  const records = [...text.matchAll(/```a11y-decision\s*\r?\n([\s\S]*?)```/g)].map((m) => m[1]);
+  const armors = [...text.matchAll(/```sshsig\s*\r?\n([\s\S]*?)```/g)].map((m) => m[1]);
+  if (records.length === 0 && armors.length === 0) {
+    throw new Error("no proof blocks in review body");
   }
-  if (typeof rawPr === "string") {
-    const trimmed = rawPr.trim();
-    if (/^[1-9]\d*$/.test(trimmed)) {
-      const parsed = Number(trimmed);
-      return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  if (records.length !== 1 || armors.length !== 1) {
+    throw new Error(
+      `review body must carry exactly one a11y-decision block and one sshsig block (found ${records.length}/${armors.length})`,
+    );
+  }
+  return { recordText: records[0].trim(), armor: armors[0].trim() };
+}
+
+/**
+ * Validate a parsed decision record against the current evaluation context.
+ * @param {unknown} record
+ * @param {{ repository: string, pr: number, headSha: string, nowMs: number }} ctx
+ * @returns {{ ok: boolean, reason?: string, canonical?: string }}
+ */
+export function validateRecord(record, ctx) {
+  if (record === null || typeof record !== "object" || Array.isArray(record)) {
+    return { ok: false, reason: "decision record is not a JSON object" };
+  }
+  for (const field of REQUIRED_RECORD_FIELDS) {
+    if (!Object.hasOwn(record, field)) return { ok: false, reason: `record misses ${field}` };
+  }
+  const r = /** @type {Record<string, unknown>} */ (record);
+  if (r.purpose !== "a11y-human-review") return { ok: false, reason: "wrong purpose" };
+  if (r.repository !== ctx.repository) return { ok: false, reason: "record repository mismatch" };
+  if (r.pr !== ctx.pr) return { ok: false, reason: "record pr mismatch" };
+  if (r.head_sha !== ctx.headSha) return { ok: false, reason: "record head_sha mismatch" };
+  if (r.decision !== "approve") return { ok: false, reason: "decision is not approve" };
+  if (!Array.isArray(r.checks) || r.checks.some((c) => typeof c !== "string")) {
+    return { ok: false, reason: "checks must be string list" };
+  }
+  const issued = Date.parse(/** @type {string} */ (r.issued_at));
+  const expires = Date.parse(/** @type {string} */ (r.expires_at));
+  if (!Number.isFinite(issued) || !Number.isFinite(expires)) {
+    return { ok: false, reason: "issued_at/expires_at are not timestamps" };
+  }
+  if (expires <= issued) return { ok: false, reason: "expires_at not after issued_at" };
+  if (expires - issued > MAX_LIFETIME_MS) return { ok: false, reason: "lifetime exceeds 7 days" };
+  if (issued > ctx.nowMs + CLOCK_SKEW_MS) return { ok: false, reason: "issued_at is in the future" };
+  if (expires <= ctx.nowMs) return { ok: false, reason: "record expired" };
+  if (typeof r.nonce !== "string" || !NONCE_RE.test(r.nonce)) {
+    return { ok: false, reason: "nonce malformed" };
+  }
+  return { ok: true, canonical: canonicalizeRecord(r) };
+}
+
+/**
+ * Read a file at a git ref. Absent/non-blob paths return present:false;
+ * any command failure throws (fail closed — a failed read must never
+ * masquerade as an absent file). Symlinks are not followed.
+ * @param {string} repoDir
+ * @param {string} sha 40/64-hex commit
+ * @param {string} rel repo-relative path (no leading slash, no ..)
+ * @returns {{ present: boolean, text: string|null }}
+ */
+export function readFileAtRef(repoDir, sha, rel) {
+  if (rel.startsWith("/") || rel.split("/").includes("..")) {
+    throw new Error(`refusing unsafe path '${rel}'`);
+  }
+  const listing = runEvidenceGit(repoDir, ["ls-tree", sha, "--", rel]);
+  const match = listing.match(/^(\d{6}) blob /m);
+  if (!match || (match[1] !== "100644" && match[1] !== "100755")) {
+    return { present: false, text: null };
+  }
+  const text = runEvidenceGit(repoDir, ["show", `${sha}:${rel}`]);
+  return { present: true, text };
+}
+
+/**
+ * Byte-exact variant of readFileAtRef for digest-covered artifacts.
+ * @param {string} repoDir
+ * @param {string} sha 40/64-hex commit
+ * @param {string} rel repo-relative path (no leading slash, no ..)
+ * @returns {{ present: boolean, bytes: Buffer|null }}
+ */
+export function readFileBytesAtRef(repoDir, sha, rel) {
+  if (rel.startsWith("/") || rel.split("/").includes("..")) {
+    throw new Error(`refusing unsafe path '${rel}'`);
+  }
+  const listing = runEvidenceGit(repoDir, ["ls-tree", sha, "--", rel]);
+  const match = listing.match(/^(\d{6}) blob /m);
+  if (!match || (match[1] !== "100644" && match[1] !== "100755")) {
+    return { present: false, bytes: null };
+  }
+  const bytes = runEvidenceGitRaw(repoDir, ["show", `${sha}:${rel}`]);
+  return { present: true, bytes };
+}
+
+/**
+ * Verify a canonical record against enrolled, non-revoked keys.
+ * @param {string} armor
+ * @param {string} canonical
+ * @param {{ principals: string, rawKey: Buffer }[]} eligible
+ * @param {Set<string>} revoked revoked base64 key bodies
+ * @param {Map<string, string>} keyBodyByRaw base64 body per key (for revocation check)
+ * @returns {{ verified: boolean, principals: string|null }}
+ */
+export function verifyAgainstKeys(armor, canonical, eligible, revoked, keyBodyByRaw) {
+  for (const { principals, rawKey } of eligible) {
+    const body = keyBodyByRaw.get(rawKey.toString("base64"));
+    if (body && revoked.has(body)) continue;
+    if (verifySshsig(armor, rawKey, canonical)) return { verified: true, principals };
+  }
+  return { verified: false, principals: null };
+}
+
+/**
+ * Find the key body in a split line: the part after a key-type token, or the
+ * lone part. Never mistakes a trailing comment for the key.
+ * @param {string[]} parts
+ * @returns {string|null}
+ */
+export function extractKeyBody(parts) {
+  if (parts.length === 1) return /^[A-Za-z0-9+/]{40,}={0,2}$/.test(parts[0]) ? parts[0] : null;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    if (/^[A-Za-z][A-Za-z0-9.+_-]*$/.test(parts[i]) && !parts[i].includes("=")) {
+      const candidate = parts[i + 1];
+      if (/^[A-Za-z0-9+/]{40,}={0,2}$/.test(candidate)) return candidate;
     }
   }
   return null;
 }
 
 /**
- * Validate OpenSSH SSHSIG armor boundaries and strip surrounding whitespace.
- * @param {unknown} rawSig
- * @returns {string | null}
+ * Map raw-key base64 back to its allowed_signers body for revocation checks.
+ * @param {string} signersText
+ * @returns {Map<string, string>}
  */
-function normalizeSshSigArmor(rawSig) {
-  if (typeof rawSig !== "string") return null;
-  const trimmed = rawSig.replace(/\r\n?/g, "\n").trim();
-  if (!trimmed || trimmed.includes("\0") || Buffer.byteLength(trimmed, "utf8") > MAX_SIGNATURE_ARMOR_BYTES) {
-    return null;
+export function buildKeyBodyMap(signersText) {
+  const map = new Map();
+  for (const rawLine of String(signersText).split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const b64 = extractKeyBody(line.split(/\s+/));
+    if (b64 === null) continue;
+    try {
+      const raw = extractEd25519Raw(Buffer.from(b64, "base64"));
+      map.set(raw.toString("base64"), b64);
+    } catch {
+      /* ineligible key; parseAllowedSigners already excluded it */
+    }
   }
-  if (!trimmed.startsWith(SSHSIG_BEGIN) || !trimmed.endsWith(SSHSIG_END)) {
-    return null;
-  }
-  const secondBegin = trimmed.indexOf(SSHSIG_BEGIN, SSHSIG_BEGIN.length);
-  if (secondBegin !== -1) {
-    return null;
-  }
-  return `${trimmed}\n`;
+  return map;
 }
 
 /**
- * Extract all `-----BEGIN SSH SIGNATURE----- ... -----END SSH SIGNATURE-----` blocks from text.
- * @param {string} text
- * @returns {string[]}
+ * Evaluate evidence form (a): current KyPython APPROVED review at head_sha.
+ * @param {object} opts
+ * @returns {{ ok: boolean, reason: string, detail?: string }}
  */
-function extractSshSigBlocks(text) {
-  const normalized = text.replace(/\r\n?/g, "\n");
-  const matches = [];
-  let cursor = 0;
-  while (cursor < normalized.length) {
-    const start = normalized.indexOf(SSHSIG_BEGIN, cursor);
-    if (start === -1) break;
-    const end = normalized.indexOf(SSHSIG_END, start + SSHSIG_BEGIN.length);
-    if (end === -1) {
-      return ["__UNTERMINATED__"];
-    }
-    matches.push(normalized.slice(start, end + SSHSIG_END.length));
-    cursor = end + SSHSIG_END.length;
-  }
-  return matches;
-}
-
-/**
- * Validate an optional declared principal field without throwing on non-string values.
- * @param {unknown} rawPrincipal
- * @param {string} label
- * @returns {{ ok: boolean, value: string | null, error?: string }}
- */
-function validateOptionalPrincipalField(rawPrincipal, label) {
-  if (rawPrincipal === undefined || rawPrincipal === null) {
-    return { ok: true, value: null };
-  }
-  if (typeof rawPrincipal !== "string" || !rawPrincipal.trim() || CONTROL_CHAR_RE.test(rawPrincipal)) {
-    return { ok: false, value: null, error: `${label} principal must be a non-empty single-line string` };
-  }
-  return { ok: true, value: rawPrincipal.trim() };
-}
-
-/**
- * Extract signed JSON record + SSHSIG armor from PR review body or raw signed text bundle.
- * Rejects plain-text, YAML, checkboxes, and ambiguous multi-block payloads.
- *
- * @param {string} rawText
- * @returns {{ hasPayload: boolean, malformed?: boolean, error?: string, record?: unknown, signature?: string, declaredDigest?: string | null, declaredPrincipal?: string | null }}
- */
-function extractSignedTextBundle(rawText) {
-  if (typeof rawText !== "string" || !rawText.trim()) {
-    return { hasPayload: false };
-  }
-  const text = rawText.replace(/\r\n?/g, "\n");
-
-  // 1. Dedicated A11Y REVIEW SIGNATURE armor block
-  const armorStart = text.indexOf(A11Y_ARMOR_BEGIN);
-  let scanText = text;
-  if (armorStart !== -1) {
-    const secondArmor = text.indexOf(A11Y_ARMOR_BEGIN, armorStart + A11Y_ARMOR_BEGIN.length);
-    const armorEnd = text.indexOf(A11Y_ARMOR_END, armorStart + A11Y_ARMOR_BEGIN.length);
-    if (secondArmor !== -1 || armorEnd === -1) {
-      return { hasPayload: true, malformed: true, error: "Malformed or duplicate A11Y REVIEW SIGNATURE block" };
-    }
-    scanText = text.slice(armorStart + A11Y_ARMOR_BEGIN.length, armorEnd).trim();
-  }
-
-  const sigBlocks = extractSshSigBlocks(scanText);
-  if (sigBlocks.includes("__UNTERMINATED__") || sigBlocks.length > 1) {
-    return { hasPayload: true, malformed: true, error: "Unterminated or multiple SSH SIGNATURE blocks" };
-  }
-
-  // Extract fenced JSON blocks (```json ... ``` or ``` ... ```)
-  const fencedJsonMatches = [];
-  const fenceRe = /```([^\n`]*)\n([\s\S]*?)```/g;
-  let fenceMatch;
-  while ((fenceMatch = fenceRe.exec(scanText)) !== null) {
-    const lang = fenceMatch[1].trim().toLowerCase();
-    const content = fenceMatch[2].trim();
-    if (lang === "json") {
-      fencedJsonMatches.push(content);
-    } else if (lang === "" && content.startsWith("{") && content.endsWith("}")) {
-      fencedJsonMatches.push(content);
-    }
-  }
-
-  let jsonCandidateText = null;
-  if (fencedJsonMatches.length > 1) {
-    return { hasPayload: true, malformed: true, error: "Multiple JSON blocks in signed review body" };
-  }
-  if (fencedJsonMatches.length === 1) {
-    jsonCandidateText = fencedJsonMatches[0];
-  } else {
-    // Strip SSHSIG block and check if remaining trimmed payload (or embedded JSON inside armor) is JSON
-    const withoutSig = sigBlocks.length === 1 ? scanText.replace(sigBlocks[0], "").trim() : scanText.trim();
-    if (withoutSig.startsWith("{") && withoutSig.endsWith("}")) {
-      jsonCandidateText = withoutSig;
-    } else if (armorStart !== -1 && sigBlocks.length === 0) {
-      // Envelope JSON inside A11Y armor: { record, signature }
-      jsonCandidateText = withoutSig;
-    }
-  }
-
-  if (sigBlocks.length === 0 && !jsonCandidateText) {
-    return { hasPayload: false };
-  }
-  if (sigBlocks.length === 1 && !jsonCandidateText) {
-    return { hasPayload: true, malformed: true, error: "SSHSIG armor present without canonical JSON decision record" };
-  }
-
-  let parsed;
+export function evaluateFormA(opts) {
+  const { reviews, ctx, signersText, revocationsText } = opts;
+  if (!Array.isArray(reviews)) return { ok: false, reason: "reviews payload is not a list" };
+  const mine = reviews
+    .filter(
+      (r) =>
+        r &&
+        r.user &&
+        r.user.login === OWNER_LOGIN &&
+        r.state === "APPROVED" &&
+        r.commit_id === ctx.headSha,
+    )
+    .sort((a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at));
+  if (mine.length === 0) return { ok: false, reason: "no current KyPython approval at head_sha" };
+  const review = mine[0];
+  if (signersText === null) return { ok: false, reason: "UNVERIFIABLE_APPROVER" };
+  let blocks;
   try {
-    parsed = parseSafeJson(jsonCandidateText, "signed decision record");
+    blocks = extractProofBlocks(review.body || "");
   } catch (err) {
-    if (sigBlocks.length === 0 && armorStart === -1) {
-      return { hasPayload: false };
+    if (/^no proof blocks/.test(err.message)) {
+      return { ok: false, reason: "approval carries no owner proof" };
     }
-    return { hasPayload: true, malformed: true, error: `Invalid signed JSON payload: ${err instanceof Error ? err.message : String(err)}` };
+    return { ok: false, reason: `proof blocks unreadable: ${err.message}` };
   }
-
-  if (!isPlainObject(parsed)) {
-    return { hasPayload: true, malformed: true, error: "Signed payload must be a JSON object" };
-  }
-
-  // Envelope format inside armor or text: { record, signature, evidence_digest? }
-  if (Object.hasOwn(parsed, "record") && isPlainObject(parsed.record)) {
-    const sig = normalizeSshSigArmor(parsed.signature ?? sigBlocks[0] ?? null);
-    if (!sig) {
-      return { hasPayload: true, malformed: true, error: "Signed payload envelope missing valid SSHSIG armor" };
-    }
-    const rawPrincipal = Object.hasOwn(parsed, "principal")
-      ? parsed.principal
-      : Object.hasOwn(parsed, "signerPrincipal")
-        ? parsed.signerPrincipal
-        : null;
-    const principalRes = validateOptionalPrincipalField(rawPrincipal, "Signed payload envelope");
-    if (!principalRes.ok) {
-      return { hasPayload: true, malformed: true, error: principalRes.error };
-    }
-    return {
-      hasPayload: true,
-      malformed: false,
-      record: parsed.record,
-      signature: sig,
-      declaredDigest: parsed.evidence_digest ?? parsed.evidenceDigest ?? null,
-      declaredPrincipal: principalRes.value,
-    };
-  }
-
-  if (sigBlocks.length === 0) {
-    return { hasPayload: false };
-  }
-  const sig = normalizeSshSigArmor(sigBlocks[0]);
-  if (!sig) {
-    return { hasPayload: true, malformed: true, error: "Malformed SSHSIG armor" };
-  }
-
-  return {
-    hasPayload: true,
-    malformed: false,
-    record: parsed,
-    signature: sig,
-    declaredDigest: null,
-    declaredPrincipal: null,
-  };
-}
-
-/**
- * Pick only the 9 canonical fields from an object when unwrapping a flat artifact envelope.
- * @param {Record<string, unknown>} obj
- * @returns {Record<string, unknown>}
- */
-function pickCanonicalFieldsOnly(obj) {
-  const out = {};
-  for (const field of CANONICAL_RECORD_FIELDS) {
-    if (Object.hasOwn(obj, field)) {
-      out[field] = obj[field];
-    }
-  }
-  return out;
-}
-
-/**
- * Load Form (b) out-of-band signed artifact from `options.artifact` or `options.artifactPath`.
- *
- * @param {Record<string, unknown>} options
- * @returns {{ present: boolean, malformed?: boolean, error?: string, record?: unknown, signature?: string, declaredDigest?: string | null, declaredPrincipal?: string | null, isEnvelope?: boolean }}
- */
-function loadArtifactCandidate(options) {
-  let rawArtifact = options.artifact ?? null;
-
-  if (typeof options.artifactPath === "string" && options.artifactPath.trim()) {
-    const fileRes = readRegularFileSafe(options.artifactPath.trim(), {
-      label: "signed artifact",
-      rejectInsideRepo: false,
-    });
-    if (!fileRes.exists || fileRes.error) {
-      return { present: true, malformed: true, error: fileRes.error || "Unable to read signed artifact" };
-    }
-    rawArtifact = fileRes.content;
-  }
-
-  let externalSig = null;
-  if (typeof options.artifactSignature === "string" && options.artifactSignature.trim()) {
-    externalSig = options.artifactSignature;
-  } else if (typeof options.signaturePath === "string" && options.signaturePath.trim()) {
-    const sigRes = readRegularFileSafe(options.signaturePath.trim(), {
-      label: "artifact signature",
-      rejectInsideRepo: false,
-    });
-    if (!sigRes.exists || sigRes.error) {
-      return { present: true, malformed: true, error: sigRes.error || "Unable to read artifact signature" };
-    }
-    externalSig = sigRes.content;
-  }
-
-  if (rawArtifact === null || rawArtifact === undefined) {
-    return { present: false };
-  }
-
-  if (typeof rawArtifact === "string") {
-    const trimmed = rawArtifact.trim();
-    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-      try {
-        rawArtifact = parseSafeJson(trimmed, "signed artifact");
-      } catch (err) {
-        return { present: true, malformed: true, error: `Invalid artifact JSON: ${err instanceof Error ? err.message : String(err)}` };
-      }
-    } else {
-      const bundle = extractSignedTextBundle(trimmed);
-      if (!bundle.hasPayload || bundle.malformed) {
-        return { present: true, malformed: true, error: bundle.error || "Malformed text artifact bundle" };
-      }
-      return { present: true, ...bundle, isEnvelope: false };
-    }
-  }
-
-  if (!isPlainObject(rawArtifact)) {
-    return { present: true, malformed: true, error: "Signed artifact must be a plain JSON object or signed bundle" };
-  }
-  assertNoForbiddenKeysDeep(rawArtifact, "artifact");
-
-  if (Object.hasOwn(rawArtifact, "record")) {
-    if (!isPlainObject(rawArtifact.record)) {
-      return { present: true, malformed: true, error: "Artifact 'record' field must be a plain object" };
-    }
-    const sig = normalizeSshSigArmor(rawArtifact.signature ?? externalSig);
-    if (!sig) {
-      return { present: true, malformed: true, error: "Signed artifact is missing valid SSHSIG armor" };
-    }
-    const rawPrincipal = Object.hasOwn(rawArtifact, "principal")
-      ? rawArtifact.principal
-      : Object.hasOwn(rawArtifact, "signerPrincipal")
-        ? rawArtifact.signerPrincipal
-        : null;
-    const principalRes = validateOptionalPrincipalField(rawPrincipal, "Signed artifact");
-    if (!principalRes.ok) {
-      return { present: true, malformed: true, error: principalRes.error };
-    }
-    return {
-      present: true,
-      malformed: false,
-      record: rawArtifact.record,
-      signature: sig,
-      declaredDigest: rawArtifact.evidence_digest ?? rawArtifact.evidenceDigest ?? rawArtifact.digest ?? null,
-      declaredPrincipal: principalRes.value,
-      isEnvelope: false,
-    };
-  }
-
-  // Flat artifact object: { purpose, repository, ..., signature?, evidence_digest?, review_id? }
-  const sig = normalizeSshSigArmor(rawArtifact.signature ?? externalSig);
-  if (!sig) {
-    return { present: true, malformed: true, error: "Signed artifact is missing valid SSHSIG armor" };
-  }
-  const rawPrincipal = Object.hasOwn(rawArtifact, "principal")
-    ? rawArtifact.principal
-    : Object.hasOwn(rawArtifact, "signerPrincipal")
-      ? rawArtifact.signerPrincipal
-      : null;
-  const principalRes = validateOptionalPrincipalField(rawPrincipal, "Signed artifact");
-  if (!principalRes.ok) {
-    return { present: true, malformed: true, error: principalRes.error };
-  }
-  return {
-    present: true,
-    malformed: false,
-    record: pickCanonicalFieldsOnly(rawArtifact),
-    signature: sig,
-    declaredDigest: rawArtifact.evidence_digest ?? rawArtifact.evidenceDigest ?? rawArtifact.digest ?? null,
-    declaredPrincipal: principalRes.value,
-    isEnvelope: true,
-  };
-}
-
-/**
- * Validate a step-map entry value in `entry.steps` when provided as an object map.
- * Allows `true`, `"pass"`, `"passed"`, `"verified"`, or justified `"na"` (`{ status: "na", justification }`).
- *
- * @param {unknown} val
- * @returns {boolean}
- */
-function isValidStepEntryValue(val) {
-  if (val === true) return true;
-  if (typeof val === "string") {
-    const norm = val.trim().toLowerCase();
-    return norm === "pass" || norm === "passed" || norm === "verified";
-  }
-  if (isPlainObject(val)) {
-    const s = typeof val.status === "string" ? val.status.trim().toLowerCase() : "";
-    if (s === "pass" || s === "passed" || s === "verified") {
-      return true;
-    }
-    if (s === "na" || s === "n/a") {
-      const justification = val.justification ?? val.reason ?? val.rationale ?? "";
-      return typeof justification === "string" && justification.trim().length > 0;
-    }
-  }
-  return false;
-}
-
-/**
- * Parse a step-coverage specification (`"1-9"`, `"1,2,..."`, `[1..9]`, or object map)
- * and verify steps `1..minRequiredCount` are covered without out-of-range or failing values.
- *
- * @param {unknown} rawSteps
- * @param {number} expectedCount
- * @param {number} [minRequiredCount=expectedCount]
- * @returns {boolean}
- */
-function coversAllProcedureSteps(rawSteps, expectedCount, minRequiredCount = expectedCount) {
-  const covered = new Set();
-
-  if (typeof rawSteps === "string") {
-    const trimmed = rawSteps.trim();
-    if (!trimmed) return false;
-    for (const part of trimmed.split(",")) {
-      const token = part.trim();
-      const range = /^(\d+)\s*(?:-|\.\.|–)\s*(\d+)$/.exec(token);
-      if (range) {
-        const start = Number(range[1]);
-        const end = Number(range[2]);
-        if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end > expectedCount) {
-          return false;
-        }
-        for (let n = start; n <= end; n += 1) covered.add(n);
-      } else if (/^\d+$/.test(token)) {
-        const n = Number(token);
-        if (n < 1 || n > expectedCount) return false;
-        covered.add(n);
-      } else {
-        return false;
-      }
-    }
-  } else if (Array.isArray(rawSteps)) {
-    for (const item of rawSteps) {
-      const n = typeof item === "number" ? item : typeof item === "string" && /^\d+$/.test(item.trim()) ? Number(item.trim()) : NaN;
-      if (!Number.isInteger(n) || n < 1 || n > expectedCount) return false;
-      covered.add(n);
-    }
-  } else if (isPlainObject(rawSteps)) {
-    for (const [key, val] of Object.entries(rawSteps)) {
-      if (!/^\d+$/.test(key)) return false;
-      const n = Number(key);
-      if (n < 1 || n > expectedCount) return false;
-      if (!isValidStepEntryValue(val)) return false;
-      covered.add(n);
-    }
-  } else {
-    return false;
-  }
-
-  for (let n = 1; n <= minRequiredCount; n += 1) {
-    if (!covered.has(n)) return false;
-  }
-  return true;
-}
-
-/**
- * Validate `skills` / `protected_skills` entry lists all `REQUIRED_PROTECTED_SKILL_IDS`.
- * @param {unknown} rawSkills
- * @returns {boolean}
- */
-function hasAllProtectedSkills(rawSkills) {
-  if (!Array.isArray(rawSkills)) return false;
-  const set = new Set(rawSkills.filter((s) => typeof s === "string").map((s) => s.trim()));
-  return REQUIRED_PROTECTED_SKILL_IDS.every((id) => set.has(id));
-}
-
-/**
- * Validate `record.checks` structure, statuses, N/A justifications, §7 step coverage,
- * and required checks (`A11Y-7.1`, `A11Y-7.2`).
- *
- * @param {unknown} checks
- * @param {string[]} requiredChecks
- * @param {{ requireProtectedSkills?: boolean }} [opts]
- * @returns {{ ok: boolean, code?: string, error?: string }}
- */
-function validateDecisionChecks(checks, requiredChecks, opts = {}) {
-  if (!isPlainObject(checks)) {
-    return { ok: false, code: "OWNER_SIGNATURE_INVALID", error: "Decision record 'checks' must be a plain object" };
-  }
-  assertNoForbiddenKeysDeep(checks, "checks");
-
-  for (const reqCheck of requiredChecks) {
-    if (!Object.hasOwn(checks, reqCheck)) {
-      return {
-        ok: false,
-        code: "OWNER_SIGNATURE_WRONG_SUBJECT",
-        error: `Decision record 'checks' is missing required check '${reqCheck}'`,
-      };
-    }
-  }
-
-  let sawExplicitSkills = false;
-  for (const [checkId, entry] of Object.entries(checks)) {
-    if (checkId === "protected_skills" || checkId === "skills") {
-      if (!hasAllProtectedSkills(entry)) {
-        return {
-          ok: false,
-          code: "OWNER_CHECK_FAILED",
-          error: `Decision record '${checkId}' must include all required protected skill IDs: ${REQUIRED_PROTECTED_SKILL_IDS.join(", ")}`,
-        };
-      }
-      sawExplicitSkills = true;
-      continue;
-    }
-
-    if (!isPlainObject(entry)) {
-      return {
-        ok: false,
-        code: "OWNER_SIGNATURE_INVALID",
-        error: `Decision record check '${checkId}' must be an object with 'status'`,
-      };
-    }
-
-    const rawStatus = typeof entry.status === "string" ? entry.status.trim().toLowerCase() : "";
-    if (rawStatus === "fail" || rawStatus === "failed" || rawStatus === "reject" || rawStatus === "blocked") {
-      return {
-        ok: false,
-        code: "OWNER_CHECK_FAILED",
-        error: `Manual check '${checkId}' reported status '${rawStatus}'`,
-      };
-    }
-
-    if (rawStatus === "na" || rawStatus === "n/a") {
-      if (GOVERNANCE_ACK_CHECK_SET.has(checkId)) {
-        return {
-          ok: false,
-          code: "OWNER_CHECK_FAILED",
-          error: `Triggered governance check '${checkId}' cannot be marked N/A`,
-        };
-      }
-      const justification = entry.justification ?? entry.reason ?? entry.rationale ?? "";
-      if (typeof justification !== "string" || justification.trim().length === 0) {
-        return {
-          ok: false,
-          code: "OWNER_CHECK_FAILED",
-          error: `Manual check '${checkId}' marked N/A without justification`,
-        };
-      }
-    } else if (rawStatus === "pass") {
-      if (Object.hasOwn(SECTION_7_PROCEDURE_STEP_COUNTS, checkId)) {
-        const expectedSteps = SECTION_7_PROCEDURE_STEP_COUNTS[checkId];
-        const minSteps = SECTION_7_ACTIVE_STEP_MINIMUMS[checkId] ?? expectedSteps;
-        if (!Object.hasOwn(entry, "steps") || entry.steps === undefined || entry.steps === null) {
-          return {
-            ok: false,
-            code: "OWNER_CHECK_FAILED",
-            error: `Manual check '${checkId}' with status 'pass' must record explicit §7 'steps' covering ${minSteps === expectedSteps ? expectedSteps : `${minSteps}-${expectedSteps}`} steps`,
-          };
-        }
-        if (!coversAllProcedureSteps(entry.steps, expectedSteps, minSteps)) {
-          return {
-            ok: false,
-            code: "OWNER_CHECK_FAILED",
-            error: `Manual check '${checkId}' steps do not cover all ${minSteps === expectedSteps ? expectedSteps : `${minSteps}-${expectedSteps}`} required §7 steps`,
-          };
-        }
-      }
-    } else {
-      return {
-        ok: false,
-        code: "OWNER_SIGNATURE_INVALID",
-        error: `Manual check '${checkId}' has invalid status '${String(entry.status)}'`,
-      };
-    }
-
-    if (Object.hasOwn(entry, "protected_skills") || Object.hasOwn(entry, "skills")) {
-      const rawSkills = Object.hasOwn(entry, "protected_skills") ? entry.protected_skills : entry.skills;
-      if (!hasAllProtectedSkills(rawSkills)) {
-        return {
-          ok: false,
-          code: "OWNER_CHECK_FAILED",
-          error: `Manual check '${checkId}' must include all required protected skill IDs: ${REQUIRED_PROTECTED_SKILL_IDS.join(", ")}`,
-        };
-      }
-      sawExplicitSkills = true;
-    }
-  }
-
-  if (opts.requireProtectedSkills && !sawExplicitSkills) {
-    return {
-      ok: false,
-      code: "OWNER_CHECK_FAILED",
-      error: `Decision record must include protected skill IDs: ${REQUIRED_PROTECTED_SKILL_IDS.join(", ")}`,
-    };
-  }
-
-  return { ok: true, protectedSkillsVerified: sawExplicitSkills };
-}
-
-/**
- * Check if a candidate OpenSSH principal is allowed by pinned `rolesPolicy` and `allowedPrincipals`.
- * Rejects principals belonging exclusively to `coder` or `spec-author` roles (`roles.yml`).
- *
- * @param {string} principal
- * @param {{ rolesPolicy: ReturnType<typeof normalizeRolesPolicy> | null, allowedPrincipals: Set<string> | null }} policy
- * @returns {boolean}
- */
-function isPrincipalRoleAuthorized(principal, { rolesPolicy, allowedPrincipals }) {
-  if (!principal || typeof principal !== "string") return false;
-  const norm = principal.trim().toLowerCase();
-  if (allowedPrincipals && !allowedPrincipals.has(principal) && !allowedPrincipals.has(norm)) {
-    return false;
-  }
-  if (!rolesPolicy) {
-    return true;
-  }
-  if ((rolesPolicy.coders.has(norm) || rolesPolicy.specAuthors.has(norm)) && !rolesPolicy.approvers.has(norm)) {
-    return false;
-  }
-  return rolesPolicy.approvers.has(norm) || norm === rolesPolicy.owner || norm === "ky-owner";
-}
-
-/**
- * Cryptographically verify `canonicalBytes` + `signatureArmor` via `/usr/bin/ssh-keygen -Y verify`.
- * Uses `spawnSync` with explicit argument arrays (`shell: false`), `0700` tmpdir, and `0600` sig file.
- *
- * @param {{
- *   canonicalBytes: Buffer,
- *   signatureArmor: string,
- *   trustRoot: ReturnType<typeof loadPinnedTrustRoot>,
- *   sshKeygenPath: string,
- *   explicitPrincipal?: string | null,
- *   rolesPolicy: ReturnType<typeof normalizeRolesPolicy> | null,
- *   allowedPrincipals: Set<string> | null
- * }} params
- * @returns {{ ok: boolean, status?: string, code?: string, principal?: string, keyFingerprint?: string | null, error?: string }}
- */
-function verifySshSignature({
-  canonicalBytes,
-  signatureArmor,
-  trustRoot,
-  sshKeygenPath,
-  explicitPrincipal = null,
-  rolesPolicy = null,
-  allowedPrincipals = null,
-}) {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "a11y-osa-verify-"));
+  let record;
   try {
-    fs.chmodSync(tmpDir, 0o700);
-    const sigPath = path.join(tmpDir, "approval.sig");
-    fs.writeFileSync(sigPath, signatureArmor, { encoding: "utf8", mode: 0o600 });
-
-    let candidatePrincipals;
-    if (explicitPrincipal) {
-      if (!trustRoot.signers.principals.has(explicitPrincipal)) {
-        return {
-          ok: false,
-          code: "OWNER_SIGNATURE_INVALID",
-          error: `Signer principal '${explicitPrincipal}' is not enrolled in pinned allowed_signers`,
-        };
-      }
-      candidatePrincipals = [explicitPrincipal];
-    } else {
-      const fpRes = spawnSync(
-        sshKeygenPath,
-        ["-Y", "find-principals", "-f", trustRoot.allowedSignersPath, "-s", sigPath],
-        { encoding: "utf8", shell: false },
-      );
-      if (fpRes.error || fpRes.signal !== null || fpRes.status === null) {
-        return {
-          ok: false,
-          status: "HOLD",
-          code: "VERIFIER_UNAVAILABLE",
-          error: `VERIFIER_UNAVAILABLE: ssh-keygen failed (${fpRes.error?.message || fpRes.signal || "null status"})`,
-        };
-      }
-      if (fpRes.status !== 0) {
-        return {
-          ok: false,
-          code: "OWNER_SIGNATURE_INVALID",
-          error: "Signature does not match any pinned key in allowed_signers or signature armor is invalid",
-        };
-      }
-      candidatePrincipals = String(fpRes.stdout || "")
-        .replace(/\r\n?/g, "\n")
-        .split("\n")
-        .map((p) => p.trim())
-        .filter((p) => p && trustRoot.signers.principals.has(p));
-    }
-
-    if (candidatePrincipals.length === 0) {
-      return {
-        ok: false,
-        code: "OWNER_SIGNATURE_INVALID",
-        error: "No pinned principal in allowed_signers matched signature",
-      };
-    }
-
-    const authorizedPrincipals = candidatePrincipals.filter((p) =>
-      isPrincipalRoleAuthorized(p, { rolesPolicy, allowedPrincipals }),
-    );
-    if (authorizedPrincipals.length === 0) {
-      return {
-        ok: false,
-        code: "OWNER_APPROVER_UNAUTHORIZED",
-        error: `Signer principal '${candidatePrincipals.join(", ")}' is not authorized as a §7 approver under pinned roles policy`,
-      };
-    }
-
-    let sawRevoked = false;
-    let lastErr = "";
-    for (const principal of authorizedPrincipals) {
-      const verifyArgs = [
-        "-Y",
-        "verify",
-        "-f",
-        trustRoot.allowedSignersPath,
-        "-I",
-        principal,
-        "-n",
-        A11Y_REVIEW_NAMESPACE,
-        "-s",
-        sigPath,
-      ];
-      if (trustRoot.revokedKeysPath) {
-        verifyArgs.push("-r", trustRoot.revokedKeysPath);
-      }
-
-      const verifyRes = spawnSync(sshKeygenPath, verifyArgs, {
-        input: canonicalBytes,
-        encoding: "utf8",
-        shell: false,
-      });
-
-      if (verifyRes.error || verifyRes.signal !== null || verifyRes.status === null) {
-        return {
-          ok: false,
-          status: "HOLD",
-          code: "VERIFIER_UNAVAILABLE",
-          error: `VERIFIER_UNAVAILABLE: ssh-keygen -Y verify failed to execute (${verifyRes.error?.message || verifyRes.signal || "null status"})`,
-        };
-      }
-
-      if (verifyRes.status === 0) {
-        const stdout = String(verifyRes.stdout || "");
-        const fpMatch = /\bkey\s+(SHA256:[^\s]+)/.exec(stdout);
-        return {
-          ok: true,
-          principal,
-          keyFingerprint: fpMatch ? fpMatch[1] : null,
-        };
-      }
-
-      lastErr = String(verifyRes.stderr || verifyRes.stdout || "").trim();
-
-      // If -r revoked_keys was supplied, classify whether the signature was cryptographically valid
-      // under allowed_signers and specifically rejected due to key revocation (OSA-5.2).
-      if (trustRoot.revokedKeysPath) {
-        const withoutRevArgs = verifyArgs.slice(0, -2);
-        const noRevRes = spawnSync(sshKeygenPath, withoutRevArgs, {
-          input: canonicalBytes,
-          encoding: "utf8",
-          shell: false,
-        });
-        if (!noRevRes.error && noRevRes.signal === null && noRevRes.status === 0) {
-          sawRevoked = true;
-        }
-      }
-    }
-
-    if (sawRevoked) {
-      return {
-        ok: false,
-        code: "OWNER_SIGNATURE_REVOKED",
-        error: "Signing key is revoked in pinned revoked_keys list (OSA-5.2)",
-      };
-    }
-
-    return {
-      ok: false,
-      code: "OWNER_SIGNATURE_INVALID",
-      error: lastErr || "OpenSSH signature verification failed",
-    };
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-}
-
-/**
- * Verify one extracted candidate (Form a review or Form b artifact) through the complete
- * OSA-4.4 + §7 pipeline: digest check -> OpenSSH verify -> strict 9-field schema ->
- * subject match -> RFC3339 & 24h TTL -> nonce & replay -> non-self-approval -> decision.
- *
- * @param {Record<string, unknown>} candidate
- * @param {Record<string, unknown>} ctx
- */
-function verifyCandidateEvidence(candidate, ctx) {
-  if (!isPlainObject(candidate.record)) {
-    return { ok: false, code: "OWNER_SIGNATURE_INVALID", error: "Signed decision record must be a JSON object" };
-  }
-  assertNoForbiddenKeysDeep(candidate.record, "decision record");
-
-  let canonicalStr;
-  try {
-    canonicalStr = canonicalJson(candidate.record);
-  } catch (err) {
-    return {
-      ok: false,
-      code: "OWNER_SIGNATURE_INVALID",
-      error: `Unable to canonicalize decision record: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-  const canonicalBytes = Buffer.from(canonicalStr, "utf8");
-  const computedHex = crypto.createHash("sha256").update(canonicalBytes).digest("hex");
-  const computedDigest = `sha256:${computedHex}`;
-
-  const checkDeclaredDigest = (rawDigest, label) => {
-    if (rawDigest === null || rawDigest === undefined) return null;
-    if (typeof rawDigest !== "string" || !rawDigest.trim()) {
-      return `${label} must be a non-empty sha256 digest string`;
-    }
-    const norm = rawDigest.trim().toLowerCase();
-    const expected = norm.startsWith("sha256:") ? computedDigest : HEX_SHA256_RE.test(norm) ? computedHex : null;
-    if (!expected || norm !== expected) {
-      return `${label} mismatch: expected '${computedDigest}', got '${rawDigest}'`;
-    }
-    return null;
-  };
-
-  const digestErr =
-    checkDeclaredDigest(candidate.declaredDigest, "artifact evidence_digest") ??
-    checkDeclaredDigest(ctx.expectedEvidenceDigest, "expectedEvidenceDigest");
-  if (digestErr) {
-    return { ok: false, code: "OWNER_SIGNATURE_INVALID", error: digestErr };
-  }
-
-  // OSA-1.2 / OSA-4.4 step 3: cryptographically verify canonical bytes before trusting fields
-  const sigResult = verifySshSignature({
-    canonicalBytes,
-    signatureArmor: candidate.signature,
-    trustRoot: ctx.trustRoot,
-    sshKeygenPath: ctx.sshKeygenPath,
-    explicitPrincipal: candidate.declaredPrincipal || ctx.explicitPrincipal,
-    rolesPolicy: ctx.trustRoot.rolesPolicy,
-    allowedPrincipals: ctx.allowedPrincipals,
-  });
-  if (!sigResult.ok) {
-    return sigResult;
-  }
-
-  // OSA-4.4 step 4: strict 9-field schema and purpose validation
-  const rec = candidate.record;
-  const keys = Object.keys(rec);
-  const missing = CANONICAL_RECORD_FIELDS.filter((f) => !Object.hasOwn(rec, f));
-  const extra = keys.filter((k) => !CANONICAL_RECORD_FIELD_SET.has(k));
-  if (missing.length > 0 || extra.length > 0) {
-    const parts = [];
-    if (missing.length > 0) parts.push(`missing field(s): ${missing.join(", ")}`);
-    if (extra.length > 0) parts.push(`unexpected field(s): ${extra.join(", ")}`);
-    return {
-      ok: false,
-      code: "OWNER_SIGNATURE_INVALID",
-      error: `Signed decision record schema invalid (${parts.join("; ")})`,
-    };
-  }
-
-  if (rec.purpose !== A11Y_REVIEW_PURPOSE) {
-    return {
-      ok: false,
-      code: "OWNER_SIGNATURE_INVALID",
-      error: `Invalid decision record purpose '${String(rec.purpose)}' (expected '${A11Y_REVIEW_PURPOSE}')`,
-    };
-  }
-
-  if (rec.decision !== "approve" && rec.decision !== "reject") {
-    return {
-      ok: false,
-      code: "OWNER_SIGNATURE_INVALID",
-      error: `Invalid decision value '${String(rec.decision)}' (expected 'approve' or 'reject')`,
-    };
-  }
-
-  // OSA-4.4 step 5: exact subject binding (repository, pr, head_sha, checks)
-  if (!ctx.repository || typeof rec.repository !== "string" || rec.repository.trim().toLowerCase() !== ctx.repository.toLowerCase()) {
-    return {
-      ok: false,
-      code: "OWNER_SIGNATURE_WRONG_SUBJECT",
-      error: `Decision record repository '${String(rec.repository)}' does not match '${ctx.repository || "(missing)"}'`,
-    };
-  }
-
-  const recordPr = typeof rec.pr === "number" && Number.isInteger(rec.pr) && rec.pr > 0 ? rec.pr : null;
-  if (!ctx.prNumber || recordPr !== ctx.prNumber) {
-    return {
-      ok: false,
-      code: "OWNER_SIGNATURE_WRONG_SUBJECT",
-      error: `Decision record PR '${String(rec.pr)}' does not match PR #${ctx.prNumber || "(missing)"}`,
-    };
-  }
-
-  if (
-    !ctx.headSha ||
-    !HEX_SHA_RE.test(ctx.headSha) ||
-    typeof rec.head_sha !== "string" ||
-    !HEX_SHA_RE.test(rec.head_sha) ||
-    rec.head_sha.toLowerCase() !== ctx.headSha.toLowerCase()
-  ) {
-    return {
-      ok: false,
-      code: "OWNER_SIGNATURE_WRONG_SUBJECT",
-      error: `Decision record head_sha '${String(rec.head_sha)}' does not match current PR head '${ctx.headSha || "(missing)"}'`,
-    };
-  }
-
-  // Validate time window (strict RFC3339 with timezone, TTL <= 24h, now in [issued_at, expires_at))
-  let issuedParsed;
-  let expiresParsed;
-  try {
-    issuedParsed = parseStrictRfc3339(rec.issued_at, "issued_at");
-    expiresParsed = parseStrictRfc3339(rec.expires_at, "expires_at");
-  } catch (err) {
-    return {
-      ok: false,
-      code: "OWNER_SIGNATURE_EXPIRED",
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
-  if (expiresParsed.epochMs <= issuedParsed.epochMs) {
-    return {
-      ok: false,
-      code: "OWNER_SIGNATURE_EXPIRED",
-      error: "Decision record expires_at must be strictly greater than issued_at",
-    };
-  }
-  if (expiresParsed.epochMs - issuedParsed.epochMs > MAX_REVIEW_TTL_MS) {
-    return {
-      ok: false,
-      code: "OWNER_SIGNATURE_EXPIRED",
-      error: `Decision record lifetime exceeds maximum 24h TTL (${MAX_REVIEW_TTL_MS}ms)`,
-    };
-  }
-  if (ctx.nowMs < issuedParsed.epochMs || ctx.nowMs >= expiresParsed.epochMs) {
-    return {
-      ok: false,
-      code: "OWNER_SIGNATURE_EXPIRED",
-      error: `Decision record is outside validity window [${rec.issued_at}, ${rec.expires_at})`,
-    };
-  }
-
-  // Validate nonce, record-level revocation, and replay
-  if (typeof rec.nonce !== "string" || rec.nonce.trim().length === 0 || rec.nonce !== rec.nonce.trim() || CONTROL_CHAR_RE.test(rec.nonce)) {
-    return {
-      ok: false,
-      code: "OWNER_SIGNATURE_INVALID",
-      error: "Decision record 'nonce' must be a non-empty trimmed single-line string",
-    };
-  }
-  if (ctx.revokedNonces.has(rec.nonce)) {
-    return {
-      ok: false,
-      code: "OWNER_SIGNATURE_REVOKED",
-      error: `Decision record nonce '${rec.nonce}' is revoked`,
-    };
-  }
-  if (ctx.usedNonces.has(rec.nonce)) {
-    return {
-      ok: false,
-      code: "OWNER_SIGNATURE_REPLAYED",
-      error: `Decision record nonce '${rec.nonce}' has already been consumed (replay rejected)`,
-    };
-  }
-
-  // Non-self-approval enforcement when disallowed (via options or pinned roles.yml),
-  // mapping canonical owner principal alias "ky-owner" to the configured owner login.
-  if (ctx.nonSelfApproval && ctx.prAuthor) {
-    const ownerLogin = ctx.trustRoot.rolesPolicy?.owner || DEFAULT_OWNER_GITHUB_LOGIN.toLowerCase();
-    const resolveCanonicalIdentity = (id) => {
-      const norm = id.trim().toLowerCase();
-      return norm === "ky-owner" ? ownerLogin : norm;
-    };
-    const authorCanonical = resolveCanonicalIdentity(ctx.prAuthor);
-    const reviewActorCanonical = candidate.reviewAuthor ? resolveCanonicalIdentity(candidate.reviewAuthor) : null;
-    const signerCanonical = resolveCanonicalIdentity(sigResult.principal);
-    const actorCanonical = ctx.actor ? resolveCanonicalIdentity(ctx.actor) : null;
-    if (
-      (reviewActorCanonical && reviewActorCanonical === authorCanonical) ||
-      signerCanonical === authorCanonical ||
-      (actorCanonical && actorCanonical === authorCanonical && candidate.form === "signed-artifact")
-    ) {
-      return {
-        ok: false,
-        code: "SELF_APPROVAL_DISALLOWED",
-        error: `Self-approval is disallowed for PR author '${ctx.prAuthor}'`,
-      };
-    }
-  }
-
-  // Validate checks (applicable procedures, justified N/A, governance acks, protected skills)
-  const checksResult = validateDecisionChecks(rec.checks, ctx.requiredChecks, {
-    requireProtectedSkills: ctx.requireProtectedSkills,
-  });
-  if (!checksResult.ok) {
-    return checksResult;
-  }
-
-  // Explicit signed "reject" blocks fail-closed even when validly signed
-  if (rec.decision === "reject") {
-    return {
-      ok: false,
-      code: "OWNER_DECISION_REJECTED",
-      error: `Signed owner decision on ${ctx.headSha} is 'reject' (principal=${sigResult.principal}, key=${sigResult.keyFingerprint || "unknown"})`,
-      principal: sigResult.principal,
-      keyFingerprint: sigResult.keyFingerprint,
-      evidenceForm: candidate.form,
-      evidenceDigest: computedDigest,
-      checks: rec.checks,
-      protectedSkillsVerified: checksResult.protectedSkillsVerified,
-    };
-  }
-
-  return {
-    ok: true,
-    principal: sigResult.principal,
-    keyFingerprint: sigResult.keyFingerprint,
-    evidenceForm: candidate.form,
-    evidenceDigest: computedDigest,
-    checks: rec.checks,
-    protectedSkillsVerified: checksResult.protectedSkillsVerified,
-    issuedMs: issuedParsed.epochMs,
-    submittedMs: candidate.submittedMs ?? issuedParsed.epochMs,
-  };
-}
-
-/**
- * Determine failure priority when multiple candidates fail and none succeed.
- * @param {string} code
- * @returns {number}
- */
-function failureCodePriority(code) {
-  switch (code) {
-    case "VERIFIER_UNAVAILABLE":
-      return 100;
-    case "OWNER_DECISION_REJECTED":
-      return 90;
-    case "OWNER_SIGNATURE_REVOKED":
-      return 80;
-    case "OWNER_SIGNATURE_REPLAYED":
-      return 70;
-    case "OWNER_SIGNATURE_EXPIRED":
-      return 60;
-    case "SELF_APPROVAL_DISALLOWED":
-      return 55;
-    case "OWNER_APPROVER_UNAUTHORIZED":
-      return 50;
-    case "OWNER_CHECK_FAILED":
-      return 45;
-    case "OWNER_SIGNATURE_WRONG_SUBJECT":
-      return 40;
-    case "OWNER_SIGNATURE_INVALID":
-      return 30;
-    default:
-      return 10;
-  }
-}
-
-/**
- * Resolve optional string/Set policy lists from `options`.
- * @param {unknown} raw
- * @returns {Set<string>}
- */
-function toStringSet(raw, lowercase = false) {
-  const out = new Set();
-  const items = raw instanceof Set ? [...raw] : Array.isArray(raw) ? raw : [];
-  for (const item of items) {
-    if (typeof item === "string" && item.trim()) {
-      out.add(lowercase ? item.trim().toLowerCase() : item.trim());
-    }
-  }
-  return out;
-}
-
-/**
- * Build final structured result with `checkRun`, `summaryMarkdown`, and `annotations` (`A11Y-1.10`).
- */
-function finalizeOutcome({
-  ok,
-  status,
-  code,
-  verdict,
-  conclusion,
-  required,
-  requiresReview,
-  reason,
-  remediation = null,
-  mode,
-  baseMode,
-  repository = null,
-  pr = null,
-  headSha = null,
-  reasons = [],
-  requiredChecks = [],
-  signerPrincipal = null,
-  keyFingerprint = null,
-  evidenceForm = null,
-  evidenceDigest = null,
-  checks = null,
-  protectedSkillIds = null,
-  automatedComplete = undefined,
-}) {
-  const mvStatus =
-    status === "NOT_APPLICABLE"
-      ? "na"
-      : status === "VERIFIED"
-        ? "verified"
-        : "action_required";
-
-  const summaryMode = mode === "ui:true" || mode === "ui:false" ? mode : "undeclared";
-  const summaryInput = {
-    mode: summaryMode,
-    passed: ok,
-    pr: repository || pr ? { repository, number: pr } : undefined,
-    classificationError: mode === "undeclared" ? reason : undefined,
-    completeness: {
-      ...(typeof automatedComplete === "boolean" ? { automatedComplete } : {}),
-      manualVerification: {
-        status: mvStatus,
-        code,
-        reason,
-      },
-    },
-    stageErrors: !ok && mode !== "undeclared" ? [{ stage: "manual-check", message: reason }] : [],
-  };
-
-  const summaryMarkdown = renderSummary(summaryInput);
-  const annotations = formatAnnotations(summaryInput);
-  const checkSummary = remediation ? `${reason}\n\nRemediation: ${remediation}` : reason;
-
-  return {
-    ok,
-    passed: ok,
-    required,
-    requiresReview,
-    status,
-    code,
-    verdict,
-    conclusion,
-    reason,
-    remediation,
-    mode,
-    baseMode,
-    repository,
-    pr,
-    headSha,
-    reasons,
-    requiredChecks,
-    protectedSkillIds: Array.isArray(protectedSkillIds) ? protectedSkillIds : [],
-    signerPrincipal,
-    keyFingerprint,
-    evidenceForm,
-    evidenceDigest,
-    checks,
-    checkRun: {
-      name: CHECK_RUN_NAME,
-      head_sha: headSha,
-      status: "completed",
-      conclusion,
-      output: {
-        title: `${CHECK_RUN_NAME}: ${code}`,
-        summary: checkSummary,
-        text: summaryMarkdown,
-      },
-    },
-    summaryMarkdown,
-    annotations,
-  };
-}
-
-/**
- * Evaluate §7 manual verification / `Spec ID: OSA` owner proof status for a PR.
- * Completely stateless per call (`A11Y-7.3`).
- *
- * @param {Record<string, unknown>} [options]
- */
-export function evaluateManualCheck(options = {}) {
-  if (!isPlainObject(options)) {
-    throw new TypeError("evaluateManualCheck options must be a plain object");
-  }
-  assertNoForbiddenKeys(options, "options");
-
-  const repository = typeof options.repository === "string" ? options.repository.trim() || null : null;
-  const prNumber = normalizePositiveInt(options.pr);
-  const pr = prNumber ?? (options.pr !== undefined && options.pr !== null ? options.pr : null);
-
-  const cls = resolveClassificationState(options);
-  const headSha =
-    typeof options.headSha === "string" && options.headSha.trim()
-      ? options.headSha.trim()
-      : cls.headCommit;
-
-  const uiSignal = resolveUiChangeSignal(options, cls);
-  const governanceTriggered = cls.exemptChanged || cls.isUiDowngrade || cls.isConfigDeleted;
-  const reasons = [...cls.reasons];
-  if (uiSignal.uiChanged === true && !reasons.includes("ui-paths-changed")) {
-    reasons.push("ui-paths-changed");
-  }
-
-  // Undeclared / deleted .a11y.yml always fails closed (A11Y-1.4, OD-3).
-  if (cls.mode === "undeclared") {
-    const deleteNote = cls.isConfigDeleted
-      ? ".a11y.yml deleted relative to origin/<base_ref> and head configuration is undeclared"
-      : cls.classificationErrors[0] || "Repository .a11y.yml is missing or schema-invalid (undeclared)";
-    return finalizeOutcome({
-      ok: false,
-      status: "BLOCKED",
-      code: "UNDECLARED_CONFIG",
-      verdict: "fail",
-      conclusion: "action_required",
-      required: true,
-      requiresReview: true,
-      reason: deleteNote,
-      remediation: "Restore or add a schema-valid .a11y.yml on PR head (ui:true or ui:false with rationale).",
-      mode: cls.mode,
-      baseMode: cls.baseMode,
-      repository,
-      pr,
-      headSha,
-      reasons,
-      automatedComplete: options.automatedComplete,
-    });
-  }
-
-  // Fail closed when UI-change / changed-files signal is omitted or invalid.
-  if (!uiSignal.known && (!governanceTriggered || uiSignal.invalidInput)) {
-    return finalizeOutcome({
-      ok: false,
-      status: "BLOCKED",
-      code: "UI_CHANGE_STATUS_UNKNOWN",
-      verdict: "fail",
-      conclusion: "action_required",
-      required: true,
-      requiresReview: true,
-      reason: uiSignal.error || "UI change status is unknown; failing closed.",
-      remediation: "Supply repoDir, valid changedFiles, or explicit --ui-changed / uiChangeResult / uiChangeDetector.",
-      mode: cls.mode,
-      baseMode: cls.baseMode,
-      repository,
-      pr,
-      headSha,
-      reasons,
-      automatedComplete: options.automatedComplete,
-    });
-  }
-
-  const requiresReview = governanceTriggered || uiSignal.uiChanged === true;
-  if (!requiresReview) {
-    const naReason =
-      cls.mode === "ui:false"
-        ? "N/A: trusted .a11y.yml classifies repository as ui:false with no web-serving paths, waiver changes, or downgrades."
-        : "N/A: PR touches only non-UI paths (uiChanged=false) with no waiver changes or UI downgrades.";
-    return finalizeOutcome({
-      ok: true,
-      status: "NOT_APPLICABLE",
-      code: "NOT_APPLICABLE",
-      verdict: "na",
-      conclusion: "success",
-      required: false,
-      requiresReview: false,
-      reason: naReason,
-      mode: cls.mode,
-      baseMode: cls.baseMode,
-      repository,
-      pr,
-      headSha,
-      reasons,
-      automatedComplete: options.automatedComplete,
-    });
-  }
-
-  const requiredChecks = computeRequiredChecks({
-    uiChanged: uiSignal.uiChanged,
-    exemptChanged: cls.exemptChanged,
-    isUiDowngrade: cls.isUiDowngrade,
-    isConfigDeleted: cls.isConfigDeleted,
-    customRequiredChecks: Array.isArray(options.requiredChecks) ? options.requiredChecks : undefined,
-  });
-
-  const repoWorkspaceDir =
-    typeof options.repoDir === "string" && options.repoDir.trim() ? options.repoDir.trim() : null;
-  const trustRoot = loadPinnedTrustRoot(options, repoWorkspaceDir);
-  if (!trustRoot.ok) {
-    return finalizeOutcome({
-      ok: false,
-      status: "UNVERIFIABLE_APPROVER",
-      code: "UNVERIFIABLE_APPROVER",
-      verdict: "blocked",
-      conclusion: "action_required",
-      required: true,
-      requiresReview: true,
-      reason: `UNVERIFIABLE_APPROVER: ${trustRoot.error}`,
-      remediation:
-        "PR-branch keys are untrusted; pin owner public keys in allowed_signers on KyPython/ai-governance main outside PR workspace and complete OSA B1.",
-      mode: cls.mode,
-      baseMode: cls.baseMode,
-      repository,
-      pr,
-      headSha,
-      reasons,
-      requiredChecks,
-      automatedComplete: options.automatedComplete,
-    });
-  }
-
-  let nowMs;
-  try {
-    nowMs = resolveNowMs(options.now);
-  } catch (err) {
-    return finalizeOutcome({
-      ok: false,
-      status: "BLOCKED",
-      code: "INVALID_EVALUATION_TIME",
-      verdict: "fail",
-      conclusion: "action_required",
-      required: true,
-      requiresReview: true,
-      reason: err instanceof Error ? err.message : String(err),
-      mode: cls.mode,
-      baseMode: cls.baseMode,
-      repository,
-      pr,
-      headSha,
-      reasons,
-      requiredChecks,
-      automatedComplete: options.automatedComplete,
-    });
-  }
-
-  const allowedApprovers = options.allowedApprovers !== undefined
-    ? toStringSet(options.allowedApprovers, true)
-    : trustRoot.rolesPolicy
-      ? trustRoot.rolesPolicy.approvers
-      : new Set([DEFAULT_OWNER_GITHUB_LOGIN.toLowerCase()]);
-
-  const allowedPrincipals = options.allowedPrincipals !== undefined
-    ? toStringSet(options.allowedPrincipals, false)
-    : null;
-
-  const nonSelfApproval =
-    options.nonSelfApproval === true ||
-    options.disallowSelfApproval === true ||
-    Boolean(trustRoot.rolesPolicy?.nonSelfApproval);
-
-  const principalOptRes = validateOptionalPrincipalField(options.signerPrincipal, "options.signerPrincipal");
-  if (!principalOptRes.ok) {
-    return finalizeOutcome({
-      ok: false,
-      status: "BLOCKED",
-      code: "OWNER_SIGNATURE_INVALID",
-      verdict: "fail",
-      conclusion: "action_required",
-      required: true,
-      requiresReview: true,
-      reason: `OWNER_SIGNATURE_INVALID: ${principalOptRes.error}`,
-      mode: cls.mode,
-      baseMode: cls.baseMode,
-      repository,
-      pr,
-      headSha,
-      reasons,
-      requiredChecks,
-      automatedComplete: options.automatedComplete,
-    });
-  }
-
-  const ctx = {
-    trustRoot,
-    sshKeygenPath:
-      typeof options.sshKeygenPath === "string" && options.sshKeygenPath.trim()
-        ? options.sshKeygenPath.trim()
-        : DEFAULT_SSH_KEYGEN_PATH,
-    explicitPrincipal: principalOptRes.value,
-    allowedPrincipals,
-    repository,
-    prNumber,
-    headSha,
-    nowMs,
-    usedNonces: toStringSet(options.usedNonces, false),
-    revokedNonces: toStringSet(options.revokedNonces, false),
-    requiredChecks,
-    requireProtectedSkills: options.requireProtectedSkills !== false,
-    expectedEvidenceDigest: options.expectedEvidenceDigest ?? null,
-    nonSelfApproval,
-    prAuthor: typeof options.prAuthor === "string" && options.prAuthor.trim() ? options.prAuthor.trim() : null,
-    actor: typeof options.actor === "string" && options.actor.trim() ? options.actor.trim() : null,
-  };
-
-  const candidates = [];
-  const failures = [];
-
-  // Form (a): PR reviews (ignore dismissed and pending; PR body / YAML checkboxes are never accepted)
-  const rawReviews = Array.isArray(options.reviews) ? options.reviews : [];
-  for (let idx = 0; idx < rawReviews.length; idx += 1) {
-    const review = rawReviews[idx];
-    if (!isPlainObject(review)) continue;
-    assertNoForbiddenKeysDeep(review, `reviews[${idx}]`);
-
-    const state = typeof review.state === "string" ? review.state.trim().toUpperCase() : "";
-    if (review.dismissed === true || state === "DISMISSED" || state === "PENDING") {
-      continue;
-    }
-
-    const reviewAuthor =
-      typeof review.user?.login === "string"
-        ? review.user.login.trim()
-        : typeof review.author === "string"
-          ? review.author.trim()
-          : "";
-    const commitId =
-      typeof review.commit_id === "string"
-        ? review.commit_id.trim()
-        : typeof review.commitId === "string"
-          ? review.commitId.trim()
-          : "";
-
-    const bundle = extractSignedTextBundle(typeof review.body === "string" ? review.body : "");
-    if (!bundle.hasPayload) {
-      continue;
-    }
-    if (bundle.malformed) {
-      if (state === "APPROVED" && reviewAuthor && allowedApprovers.has(reviewAuthor.toLowerCase())) {
-        failures.push({ code: "OWNER_SIGNATURE_INVALID", error: bundle.error || "Malformed signed review body" });
-      }
-      continue;
-    }
-
-    if (!reviewAuthor || !allowedApprovers.has(reviewAuthor.toLowerCase())) {
-      failures.push({
-        code: "OWNER_APPROVER_UNAUTHORIZED",
-        error: `GitHub review author '${reviewAuthor || "(unknown)"}' is not an authorized §7 approver`,
-      });
-      continue;
-    }
-
-    if (!commitId || !headSha || commitId.toLowerCase() !== headSha.toLowerCase()) {
-      failures.push({
-        code: "OWNER_SIGNATURE_WRONG_SUBJECT",
-        error: `GitHub review commit_id '${commitId || "(missing)"}' predates or mismatches current head_sha '${headSha || "(missing)"}'`,
-      });
-      continue;
-    }
-
-    const recDecision = isPlainObject(bundle.record) ? bundle.record.decision : null;
-    if (state !== "APPROVED" && recDecision !== "reject") {
-      continue;
-    }
-
-    let submittedMs = idx;
-    if (typeof review.submitted_at === "string" && review.submitted_at.trim()) {
-      try {
-        submittedMs = parseStrictRfc3339(review.submitted_at.trim(), "submitted_at").epochMs;
-      } catch {
-        submittedMs = idx;
-      }
-    }
-
-    candidates.push({
-      form: "github-review",
-      reviewAuthor,
-      submittedMs,
-      order: idx,
-      ...bundle,
-    });
-  }
-
-  // Form (b): out-of-band signed artifact
-  const artifact = loadArtifactCandidate(options);
-  if (artifact.present) {
-    if (artifact.malformed) {
-      failures.push({
-        code: "OWNER_SIGNATURE_INVALID",
-        error: artifact.error || "Malformed out-of-band signed artifact",
-      });
-    } else {
-      candidates.push({
-        form: "signed-artifact",
-        reviewAuthor: null,
-        submittedMs: Number.MAX_SAFE_INTEGER,
-        order: rawReviews.length,
-        ...artifact,
-      });
-    }
-  }
-
-  let latestApproval = null;
-  for (const candidate of candidates) {
-    const verdict = verifyCandidateEvidence(candidate, ctx);
-    if (verdict.status === "HOLD" || verdict.code === "VERIFIER_UNAVAILABLE") {
-      return finalizeOutcome({
-        ok: false,
-        status: "HOLD",
-        code: "VERIFIER_UNAVAILABLE",
-        verdict: "blocked",
-        conclusion: "action_required",
-        required: true,
-        requiresReview: true,
-        reason: verdict.error,
-        remediation: "Ensure /usr/bin/ssh-keygen is present and executable; verifier outage fails closed as HOLD.",
-        mode: cls.mode,
-        baseMode: cls.baseMode,
-        repository,
-        pr,
-        headSha,
-        reasons,
-        requiredChecks,
-        automatedComplete: options.automatedComplete,
-      });
-    }
-    if (!verdict.ok) {
-      if (verdict.code === "OWNER_DECISION_REJECTED") {
-        return finalizeOutcome({
-          ok: false,
-          status: "BLOCKED",
-          code: "OWNER_DECISION_REJECTED",
-          verdict: "fail",
-          conclusion: "action_required",
-          required: true,
-          requiresReview: true,
-          reason: verdict.error,
-          remediation: "Address the owner's signed rejection findings and obtain a fresh signed approval on current head_sha.",
-          mode: cls.mode,
-          baseMode: cls.baseMode,
-          repository,
-          pr,
-          headSha,
-          reasons,
-          requiredChecks,
-          signerPrincipal: verdict.principal,
-          keyFingerprint: verdict.keyFingerprint,
-          evidenceForm: verdict.evidenceForm,
-          evidenceDigest: verdict.evidenceDigest,
-          checks: verdict.checks,
-          protectedSkillIds: verdict.protectedSkillsVerified ? REQUIRED_PROTECTED_SKILL_IDS : [],
-          automatedComplete: options.automatedComplete,
-        });
-      }
-      failures.push(verdict);
-      continue;
-    }
-
-    if (
-      !latestApproval ||
-      verdict.submittedMs > latestApproval.submittedMs ||
-      (verdict.submittedMs === latestApproval.submittedMs && candidate.order >= latestApproval.order)
-    ) {
-      latestApproval = { ...verdict, order: candidate.order };
-    }
-  }
-
-  if (latestApproval) {
-    const fpNote = latestApproval.keyFingerprint ? ` (${latestApproval.keyFingerprint})` : "";
-    const skillsNote = latestApproval.protectedSkillsVerified
-      ? ` (protected skills: ${REQUIRED_PROTECTED_SKILL_IDS.join(", ")})`
-      : "";
-    return finalizeOutcome({
-      ok: true,
-      status: "VERIFIED",
-      code: "VERIFIED",
-      verdict: "pass",
-      conclusion: "success",
-      required: true,
-      requiresReview: true,
-      reason: `signature verified against the key pinned on main for principal '${latestApproval.principal}'${fpNote} via ${latestApproval.evidenceForm}${skillsNote}.`,
-      mode: cls.mode,
-      baseMode: cls.baseMode,
-      repository,
-      pr,
-      headSha,
-      reasons,
-      requiredChecks,
-      signerPrincipal: latestApproval.principal,
-      keyFingerprint: latestApproval.keyFingerprint,
-      evidenceForm: latestApproval.evidenceForm,
-      evidenceDigest: latestApproval.evidenceDigest,
-      checks: latestApproval.checks,
-      protectedSkillIds: latestApproval.protectedSkillsVerified ? REQUIRED_PROTECTED_SKILL_IDS : [],
-      automatedComplete: options.automatedComplete,
-    });
-  }
-
-  if (failures.length > 0) {
-    failures.sort((a, b) => failureCodePriority(b.code) - failureCodePriority(a.code));
-    const topFailure = failures[0];
-    return finalizeOutcome({
-      ok: false,
-      status: "BLOCKED",
-      code: topFailure.code,
-      verdict: "fail",
-      conclusion: "action_required",
-      required: true,
-      requiresReview: true,
-      reason: `${topFailure.code}: ${topFailure.error}`,
-      remediation:
-        "Submit a current @KyPython approving review or out-of-band artifact with a valid, non-expired, unrevoked, non-replayed OSA signature bound to this repository, PR, and head_sha.",
-      mode: cls.mode,
-      baseMode: cls.baseMode,
-      repository,
-      pr,
-      headSha,
-      reasons,
-      requiredChecks,
-      automatedComplete: options.automatedComplete,
-    });
-  }
-
-  return finalizeOutcome({
-    ok: false,
-    status: "BLOCKED",
-    code: "OWNER_SIGNATURE_MISSING",
-    verdict: "fail",
-    conclusion: "action_required",
-    required: true,
-    requiresReview: true,
-    reason:
-      `OWNER_SIGNATURE_MISSING: no current @KyPython approving review with canonical OSA signature or out-of-band signed artifact provided (required skills: ${REQUIRED_PROTECTED_SKILL_IDS.join(", ")}).`,
-    remediation:
-      "Submit a current @KyPython approving review carrying the canonical JSON decision record and SSHSIG armor (or an out-of-band signed artifact).",
-    mode: cls.mode,
-    baseMode: cls.baseMode,
-    repository,
-    pr,
-    headSha,
-    reasons,
-    requiredChecks,
-    automatedComplete: options.automatedComplete,
-  });
-}
-
-/**
- * Format a single `$GITHUB_OUTPUT` entry with CSPRNG heredoc delimiters when multiline
- * or explicitly requested for untrusted fields (`classify.js` pattern).
- *
- * @param {string} key
- * @param {unknown} value
- * @param {boolean} [forceHeredoc=false]
- * @returns {string}
- */
-function formatGithubOutputEntry(key, value, forceHeredoc = false) {
-  const normalized = String(value ?? "").replace(/\r\n?/g, "\n");
-  if (!forceHeredoc && !normalized.includes("\n")) {
-    return `${key}=${normalized}`;
-  }
-  let delimiter;
-  do {
-    delimiter = `ghadelimiter_${crypto.randomBytes(16).toString("hex")}`;
-  } while (normalized.includes(delimiter));
-  return `${key}<<${delimiter}\n${normalized}\n${delimiter}`;
-}
-
-/**
- * Format `evaluateManualCheck` output fields safely for `$GITHUB_OUTPUT`.
- * @param {ReturnType<typeof evaluateManualCheck>} result
- * @returns {string}
- */
-export function formatManualCheckGithubOutputs(result) {
-  const entries = [
-    formatGithubOutputEntry("ok", String(Boolean(result.ok))),
-    formatGithubOutputEntry("passed", String(Boolean(result.passed))),
-    formatGithubOutputEntry("required", String(Boolean(result.required))),
-    formatGithubOutputEntry("requires_review", String(Boolean(result.requiresReview))),
-    formatGithubOutputEntry("status", result.status ?? "BLOCKED"),
-    formatGithubOutputEntry("code", result.code ?? "BLOCKED"),
-    formatGithubOutputEntry("verdict", result.verdict ?? "fail"),
-    formatGithubOutputEntry("conclusion", result.conclusion ?? "action_required"),
-    formatGithubOutputEntry("reason", result.reason ?? "", Boolean(result.reason)),
-    formatGithubOutputEntry("remediation", result.remediation ?? "", Boolean(result.remediation)),
-    formatGithubOutputEntry("mode", result.mode ?? "undeclared"),
-    formatGithubOutputEntry("base_mode", result.baseMode ?? "absent"),
-    formatGithubOutputEntry("repository", result.repository ?? ""),
-    formatGithubOutputEntry("pr", result.pr ?? ""),
-    formatGithubOutputEntry("head_sha", result.headSha ?? ""),
-    formatGithubOutputEntry("reasons", JSON.stringify(result.reasons ?? [])),
-    formatGithubOutputEntry("required_checks", JSON.stringify(result.requiredChecks ?? [])),
-    formatGithubOutputEntry("signer_principal", result.signerPrincipal ?? ""),
-    formatGithubOutputEntry("key_fingerprint", result.keyFingerprint ?? ""),
-    formatGithubOutputEntry("evidence_form", result.evidenceForm ?? ""),
-    formatGithubOutputEntry("evidence_digest", result.evidenceDigest ?? ""),
-    formatGithubOutputEntry("check_run_json", JSON.stringify(result.checkRun ?? {}), true),
-    formatGithubOutputEntry("summary_markdown", result.summaryMarkdown ?? "", true),
-  ];
-  return `${entries.join("\n")}\n`;
-}
-
-/**
- * Safely append UTF-8 text to `$GITHUB_OUTPUT` or `$GITHUB_STEP_SUMMARY`,
- * refusing live and dangling symlinks via `lstatSync`, `O_NOFOLLOW`, and `fstatSync`.
- *
- * @param {string} targetPath
- * @param {string} payload
- * @param {string} label
- */
-function writeSafeAppendFile(targetPath, payload, label) {
-  if (typeof targetPath !== "string" || !targetPath.trim() || targetPath.includes("\0")) {
-    throw new Error(`Invalid ${label} path`);
-  }
-  const resolved = path.resolve(targetPath);
-  try {
-    const stat = fs.lstatSync(resolved);
-    if (stat.isSymbolicLink()) {
-      throw new Error(`Refusing to write ${label} through symlink '${targetPath}'`);
-    }
-    if (!stat.isFile()) {
-      throw new Error(`Refusing to write ${label} to non-regular file '${targetPath}'`);
-    }
-  } catch (err) {
-    if (err?.code !== "ENOENT") {
-      throw err;
-    }
-  }
-
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
-  const flags =
-    fs.constants.O_WRONLY |
-    fs.constants.O_CREAT |
-    fs.constants.O_APPEND |
-    (fs.constants.O_NOFOLLOW || 0);
-  let fd;
-  try {
-    fd = fs.openSync(resolved, flags, 0o600);
-    const fstat = fs.fstatSync(fd);
-    if (!fstat.isFile()) {
-      throw new Error(`Refusing to write ${label} to non-regular file '${targetPath}'`);
-    }
-    const buf = Buffer.from(payload, "utf8");
-    let offset = 0;
-    while (offset < buf.length) {
-      offset += fs.writeSync(fd, buf, offset, buf.length - offset);
-    }
-  } catch (err) {
-    if (err?.code === "ELOOP") {
-      throw new Error(`Refusing to write ${label} through symlink '${targetPath}'`);
-    }
-    throw err;
-  } finally {
-    if (fd !== undefined) {
-      fs.closeSync(fd);
-    }
-  }
-}
-
-/**
- * Parse a strict boolean CLI option value (`"true"` or `"false"`).
- * @param {string} raw
- * @param {string} flag
- * @returns {boolean}
- */
-function parseStrictBooleanArg(raw, flag) {
-  const norm = String(raw).trim().toLowerCase();
-  if (norm === "true") return true;
-  if (norm === "false") return false;
-  throw new Error(`Invalid boolean value '${raw}' for ${flag} (expected 'true' or 'false')`);
-}
-
-/**
- * Parse a JSON array of strings from CLI argument.
- * @param {string} raw
- * @param {string} flag
- * @returns {string[]}
- */
-function parseStringArrayJsonArg(raw, flag) {
-  const parsed = parseSafeJson(raw, flag);
-  if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) {
-    throw new Error(`${flag} must be a JSON array of strings`);
-  }
-  return parsed;
-}
-
-/**
- * Parse CLI arguments for `scripts/accessibility/manual-check.js`.
- * @param {string[]} argv
- */
-function parseCliArgs(argv) {
-  const opts = {
-    evalOptions: {},
-    githubOutput: process.env.GITHUB_OUTPUT || null,
-    stepSummary: process.env.GITHUB_STEP_SUMMARY || null,
-    help: false,
-  };
-
-  for (let i = 0; i < argv.length; i += 1) {
-    const flag = argv[i];
-    if (flag === "--help" || flag === "-h") {
-      opts.help = true;
-      continue;
-    }
-    if (flag === "--non-self-approval") {
-      opts.evalOptions.nonSelfApproval = true;
-      continue;
-    }
-    if (flag === "--require-protected-skills") {
-      opts.evalOptions.requireProtectedSkills = true;
-      continue;
-    }
-
-    const eqIdx = flag.indexOf("=");
-    const flagName = eqIdx === -1 ? flag : flag.slice(0, eqIdx);
-    const needValue = () => {
-      if (eqIdx !== -1) {
-        return flag.slice(eqIdx + 1);
-      }
-      if (i + 1 >= argv.length) {
-        throw new Error(`Missing value for option '${flagName}'`);
-      }
-      i += 1;
-      return argv[i];
-    };
-
-    switch (flagName) {
-      case "--repo-dir":
-      case "--repo":
-        opts.evalOptions.repoDir = path.resolve(needValue());
-        break;
-      case "--base-ref":
-        opts.evalOptions.baseRef = needValue();
-        break;
-      case "--head-ref":
-        opts.evalOptions.headRef = needValue();
-        break;
-      case "--repository":
-        opts.evalOptions.repository = needValue();
-        break;
-      case "--pr": {
-        const rawPr = needValue();
-        const prNum = normalizePositiveInt(rawPr);
-        if (!prNum) {
-          throw new Error(`Invalid --pr '${rawPr}' (expected positive integer)`);
-        }
-        opts.evalOptions.pr = prNum;
-        break;
-      }
-      case "--head-sha":
-        opts.evalOptions.headSha = needValue();
-        break;
-      case "--pr-author":
-        opts.evalOptions.prAuthor = needValue();
-        break;
-      case "--actor":
-        opts.evalOptions.actor = needValue();
-        break;
-      case "--non-self-approval":
-        opts.evalOptions.nonSelfApproval = parseStrictBooleanArg(needValue(), flagName);
-        break;
-      case "--require-protected-skills":
-        opts.evalOptions.requireProtectedSkills = parseStrictBooleanArg(needValue(), flagName);
-        break;
-      case "--ui-changed":
-        opts.evalOptions.uiChanged = parseStrictBooleanArg(needValue(), flagName);
-        break;
-      case "--changed-files-json":
-        opts.evalOptions.changedFiles = parseStringArrayJsonArg(needValue(), flagName);
-        break;
-      case "--ui-paths-json":
-        opts.evalOptions.uiPaths = parseStringArrayJsonArg(needValue(), flagName);
-        break;
-      case "--extra-globs-json":
-        opts.evalOptions.extraGlobs = parseStringArrayJsonArg(needValue(), flagName);
-        break;
-      case "--urls-json":
-        opts.evalOptions.urls = parseStringArrayJsonArg(needValue(), flagName);
-        break;
-      case "--mode":
-        opts.evalOptions.mode = needValue();
-        break;
-      case "--base-mode":
-        opts.evalOptions.baseMode = needValue();
-        break;
-      case "--gate-dir":
-        opts.evalOptions.gateDir = path.resolve(needValue());
-        break;
-      case "--allowed-signers":
-        opts.evalOptions.allowedSignersPath = path.resolve(needValue());
-        break;
-      case "--revoked-keys":
-        opts.evalOptions.revokedKeysPath = path.resolve(needValue());
-        break;
-      case "--roles-path":
-        opts.evalOptions.rolesPath = path.resolve(needValue());
-        break;
-      case "--delegations-path":
-        opts.evalOptions.delegationsPath = path.resolve(needValue());
-        break;
-      case "--signer-principal":
-        opts.evalOptions.signerPrincipal = needValue();
-        break;
-      case "--reviews-json": {
-        const parsed = parseSafeJson(needValue(), "--reviews-json");
-        if (!Array.isArray(parsed)) {
-          throw new Error("--reviews-json must be a JSON array");
-        }
-        opts.evalOptions.reviews = parsed;
-        break;
-      }
-      case "--reviews-file": {
-        const res = readRegularFileSafe(needValue(), { label: "reviews file", rejectInsideRepo: false });
-        if (!res.exists || res.error) {
-          throw new Error(res.error || "Unable to read --reviews-file");
-        }
-        const parsed = parseSafeJson(res.content, "--reviews-file");
-        if (!Array.isArray(parsed)) {
-          throw new Error("--reviews-file must contain a JSON array");
-        }
-        opts.evalOptions.reviews = parsed;
-        break;
-      }
-      case "--artifact-path":
-        opts.evalOptions.artifactPath = path.resolve(needValue());
-        break;
-      case "--artifact-json":
-        opts.evalOptions.artifact = needValue();
-        break;
-      case "--signature-path":
-        opts.evalOptions.signaturePath = path.resolve(needValue());
-        break;
-      case "--now":
-        opts.evalOptions.now = needValue();
-        break;
-      case "--required-checks-json":
-        opts.evalOptions.requiredChecks = parseStringArrayJsonArg(needValue(), flagName);
-        break;
-      case "--used-nonces-json":
-        opts.evalOptions.usedNonces = parseStringArrayJsonArg(needValue(), flagName);
-        break;
-      case "--revoked-nonces-json":
-        opts.evalOptions.revokedNonces = parseStringArrayJsonArg(needValue(), flagName);
-        break;
-      case "--ssh-keygen-path":
-        opts.evalOptions.sshKeygenPath = needValue();
-        break;
-      case "--github-output":
-        opts.githubOutput = needValue();
-        break;
-      case "--step-summary":
-        opts.stepSummary = needValue();
-        break;
-      default:
-        throw new Error(`Unknown CLI option '${flag}'`);
-    }
-  }
-
-  return opts;
-}
-
-/**
- * CLI entrypoint for `node scripts/accessibility/manual-check.js`.
- * @param {string[]} [argv]
- * @returns {number}
- */
-export function runCli(argv = process.argv.slice(2)) {
-  const opts = parseCliArgs(argv);
-  if (opts.help) {
-    process.stdout.write(
-      "Usage: manual-check.js [--repo-dir <dir>] [--base-ref <ref>] [--head-ref <ref>] [--repository <owner/repo>] [--pr <n>] [--head-sha <sha>] [--mode <ui:true|ui:false|undeclared>] [--ui-changed <true|false>] [--gate-dir <dir>] [--allowed-signers <path>] [--revoked-keys <path>] [--reviews-json <json>] [--artifact-path <path>] [--github-output <path>] [--step-summary <path>]\n",
-    );
-    return 0;
-  }
-
-  const result = evaluateManualCheck(opts.evalOptions);
-
-  if (opts.githubOutput) {
-    writeSafeAppendFile(opts.githubOutput, formatManualCheckGithubOutputs(result), "GITHUB_OUTPUT");
-  }
-  if (opts.stepSummary) {
-    writeSafeAppendFile(opts.stepSummary, result.summaryMarkdown, "GITHUB_STEP_SUMMARY");
-  }
-
-  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-
-  if (process.env.GITHUB_ACTIONS === "true" && Array.isArray(result.annotations)) {
-    for (const annotation of result.annotations) {
-      process.stdout.write(`${annotation}\n`);
-    }
-  }
-
-  return result.ok ? 0 : 1;
-}
-
-function isExecutedDirectly() {
-  if (!process.argv[1]) return false;
-  try {
-    return fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(import.meta.url));
+    record = JSON.parse(blocks.recordText);
   } catch {
-    return false;
+    return { ok: false, reason: "decision record is not JSON" };
   }
+  const checked = validateRecord(record, ctx);
+  if (!checked.ok) return { ok: false, reason: checked.reason };
+  const { eligible } = parseAllowedSigners(signersText);
+  if (eligible.length === 0) return { ok: false, reason: "UNVERIFIABLE_APPROVER" };
+  const { keys: revokedKeys, nonces: revokedNonces } = parseRevocations(revocationsText ?? "");
+  if (revokedNonces.has(record.nonce)) return { ok: false, reason: "decision nonce revoked" };
+  const keyBodyByRaw = buildKeyBodyMap(signersText);
+  const hit = verifyAgainstKeys(blocks.armor, checked.canonical, eligible, revokedKeys, keyBodyByRaw);
+  if (!hit.verified) return { ok: false, reason: "OWNER_SIGNATURE_INVALID" };
+  return { ok: true, reason: "verified KyPython approval", detail: hit.principals };
 }
 
-if (isExecutedDirectly()) {
+/**
+ * Evaluate evidence form (b): signed record + signature + evidence artifact
+ * committed on the BASE ref under `.a11y-proof/<pr>/<head_sha>/` (never on PR
+ * head, so head_sha cannot mutate). The record's `evidence_digest` must equal
+ * the sha256 of `evidence.bin`.
+ * @param {object} opts
+ * @returns {{ ok: boolean, reason: string }}
+ */
+export function evaluateFormB(opts) {
+  const { repoDir, baseSha, ctx, signersText, revocationsText } = opts;
+  const dir = `${PROOF_DIR}/${ctx.pr}/${ctx.headSha}`;
+  let recordFile;
+  let sigFile;
+  let evidenceFile;
   try {
-    process.exitCode = runCli();
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`${escapeWorkflowCommandValue(message)}\n`);
-    process.exitCode = 1;
+    recordFile = readFileAtRef(repoDir, baseSha, `${dir}/record.json`);
+    sigFile = readFileAtRef(repoDir, baseSha, `${dir}/record.sig`);
+    evidenceFile = readFileBytesAtRef(repoDir, baseSha, `${dir}/evidence.bin`);
+  } catch {
+    return { ok: false, reason: "EVIDENCE_FETCH_FAILED" };
   }
+  if (!recordFile.present || !sigFile.present || !evidenceFile.present) {
+    return { ok: false, reason: "no base-ref proof artifact" };
+  }
+  if (signersText === null) return { ok: false, reason: "UNVERIFIABLE_APPROVER" };
+  let record;
+  try {
+    record = JSON.parse(recordFile.text);
+  } catch {
+    return { ok: false, reason: "proof record is not JSON" };
+  }
+  const withDigest = /** @type {Record<string, unknown>} */ ({
+    ...record,
+  });
+  const checked = validateRecord(withDigest, ctx);
+  if (!checked.ok) return { ok: false, reason: checked.reason };
+  const evidenceDigest = crypto.createHash("sha256").update(evidenceFile.bytes).digest("hex");
+  if (record.evidence_digest !== evidenceDigest) {
+    return { ok: false, reason: "evidence digest mismatch" };
+  }
+  const canonical = canonicalizeRecord({ ...withDigest, evidence_digest: record.evidence_digest });
+  const { eligible } = parseAllowedSigners(signersText);
+  if (eligible.length === 0) return { ok: false, reason: "UNVERIFIABLE_APPROVER" };
+  const { keys: revokedKeys, nonces: revokedNonces } = parseRevocations(revocationsText ?? "");
+  if (revokedNonces.has(record.nonce)) return { ok: false, reason: "decision nonce revoked" };
+  const keyBodyByRaw = buildKeyBodyMap(signersText);
+  const hit = verifyAgainstKeys(sigFile.text.trim(), canonical, eligible, revokedKeys, keyBodyByRaw);
+  if (!hit.verified) return { ok: false, reason: "OWNER_SIGNATURE_INVALID" };
+  return { ok: true, reason: "verified out-of-band artifact" };
+}
+
+/**
+ * Combine form (a)/(b) failures into one blocking verdict. Absent evidence on
+ * both sides is OWNER_APPROVAL_ABSENT; missing keys anywhere is
+ * UNVERIFIABLE_APPROVER; otherwise the side that got furthest decides.
+ * @param {{ ok: boolean, reason: string }} formA
+ * @param {{ ok: boolean, reason: string }} formB
+ * @param {string} absentDetail
+ * @param {(reason: string, detail?: string) => object} block
+ * @returns {object}
+ */
+const ABSENT_EQUIVALENT_REASONS = new Set([
+  "no current KyPython approval at head_sha",
+  "approval carries no owner proof",
+]);
+
+export function combineFormFailures(formA, formB, absentDetail, block) {
+  if (ABSENT_EQUIVALENT_REASONS.has(formA.reason) &&
+      formB.reason === "no base-ref proof artifact") {
+    return block("OWNER_APPROVAL_ABSENT", absentDetail);
+  }
+  if (formA.reason === "UNVERIFIABLE_APPROVER" || formB.reason === "UNVERIFIABLE_APPROVER") {
+    return block("UNVERIFIABLE_APPROVER", `form (a): ${formA.reason}; form (b): ${formB.reason}`);
+  }
+  const reason = !ABSENT_EQUIVALENT_REASONS.has(formA.reason)
+    ? formA.reason
+    : formB.reason;
+  return block(reason, `form (a): ${formA.reason}; form (b): ${formB.reason}`);
+}
+
+/**
+ * Escape a value for a GitHub Actions multiline output heredoc.
+ * @param {string} name
+ * @param {string} value
+ * @returns {string}
+ */
+export function formatMultilineOutput(name, value) {
+  const delimiter = `EOF_${crypto.createHash("sha256").update(name).digest("hex").slice(0, 16)}`;
+  return `${name}<<${delimiter}\n${value}\n${delimiter}\n`;
+}
+
+/**
+ * Full §7 evaluation. Never throws for evaluation outcomes (fail closed with
+ * a blocking verdict); throws only for unusable inputs/environment.
+ * @param {object} args parsed CLI args
+ * @param {number} [nowMs]
+ * @returns {{ ok: boolean, conclusion: string, headSha: string, checkRun: object, summary: string, reason: string }}
+ */
+export function evaluate(args, nowMs = Date.now()) {
+  for (const key of [
+    "repo-dir",
+    "base-ref",
+    "head-ref",
+    "repository",
+    "pr",
+    "head-sha",
+    "pr-author",
+    "actor",
+    "reviews-file",
+    "github-output",
+    "step-summary",
+  ]) {
+    if (args[key] === undefined || args[key] === "") throw new Error(`missing --${key}`);
+  }
+  const headSha = args["head-sha"];
+  if (!SHA_HEX_RE.test(headSha)) throw new Error("head-sha is not a hex commit SHA");
+  if (!REPO_RE.test(args.repository)) throw new Error("repository must be owner/name");
+  const pr = Number(args.pr);
+  if (!Number.isInteger(pr) || pr <= 0) throw new Error("pr must be a positive integer");
+  const repoDir = args["repo-dir"];
+  const baseRef = (() => {
+    const raw = String(args["base-ref"]).replace(/^origin\//, "");
+    if (!/^[A-Za-z0-9_][A-Za-z0-9._/-]*$/.test(raw) || raw.includes("..")) {
+      throw new Error(`unsafe base-ref '${args["base-ref"]}'`);
+    }
+    return `refs/remotes/origin/${raw}`;
+  })();
+
+  const ctx = { repository: args.repository, pr, headSha, nowMs };
+  const block = (reason, detail) => ({
+    ok: false,
+    conclusion: "action_required",
+    headSha,
+    reason,
+    checkRun: {
+      output: {
+        title: "a11y-human-review: BLOCKED",
+        summary: `No verified owner proof for ${args.repository}#${pr} @ ${headSha}: ${reason}.`,
+        text: detail ?? "",
+      },
+    },
+    summary: `## a11y-human-review\n\n- Verdict: **BLOCKED** (${reason})\n- head: \`${headSha}\`\n`,
+  });
+  const pass = (title, summaryLine, detail) => ({
+    ok: true,
+    conclusion: "success",
+    headSha,
+    reason: "verified",
+    checkRun: {
+      output: { title, summary: summaryLine, text: detail ?? "" },
+    },
+    summary: `## a11y-human-review\n\n- Verdict: **SUCCESS**\n- ${summaryLine}\n- head: \`${headSha}\`\n`,
+  });
+
+  let fetchedHead;
+  try {
+    fetchedHead = runEvidenceGit(repoDir, ["rev-parse", "--verify", "refs/remotes/pr/head^{commit}"]);
+  } catch {
+    return block("EVIDENCE_FETCH_FAILED", "pr head ref is absent; reevaluation will retry");
+  }
+  if (fetchedHead.toLowerCase() !== headSha.toLowerCase()) {
+    return block("HEAD_MOVED", "pr head moved during evaluation; reevaluation will retry");
+  }
+  let baseSha;
+  try {
+    baseSha = runEvidenceGit(repoDir, ["rev-parse", "--verify", `${baseRef}^{commit}`]);
+  } catch {
+    return block("EVIDENCE_FETCH_FAILED", "base ref is absent; reevaluation will retry");
+  }
+  // PR-introduced files come from the merge-base, so base-only landings can
+  // never turn a docs-only PR UI-changing (A11Y-7.4). Config comparisons
+  // still read the base tip. Filenames travel NUL-delimited and untrimmed so
+  // quoted/odd names cannot slip past the filter.
+  let changedFiles;
+  let mergeBase;
+  try {
+    mergeBase = runEvidenceGit(repoDir, ["merge-base", baseSha, headSha]);
+    const raw = runEvidenceGitRaw(repoDir, [
+      "diff",
+      "--no-renames",
+      "--name-only",
+      "-z",
+      mergeBase,
+      headSha,
+    ]);
+    changedFiles = raw
+      .toString("utf8")
+      .split("\0")
+      .filter((l) => l !== "");
+  } catch {
+    return block("EVIDENCE_FETCH_FAILED", "diff enumeration failed; reevaluation will retry");
+  }
+  // Config and key reads fail closed as blocking verdicts (never as
+  // "absent", and never as a silent empty revocation list).
+  let baseA11y;
+  let headA11y;
+  let signersText;
+  let revocationsText;
+  try {
+    baseA11y = readFileAtRef(repoDir, baseSha, ".a11y.yml").text;
+    headA11y = readFileAtRef(repoDir, headSha, ".a11y.yml").text;
+    const signersFile = readFileAtRef(repoDir, baseSha, SIGNERS_PATH);
+    const revocationsFile = readFileAtRef(repoDir, baseSha, REVOCATIONS_PATH);
+    signersText = signersFile.present ? signersFile.text : null;
+    revocationsText = revocationsFile.present ? revocationsFile.text : "";
+  } catch {
+    return block("EVIDENCE_FETCH_FAILED", "config or key read failed; reevaluation will retry");
+  }
+  const classification = classifyConfigChange({
+    baseConfigRaw: baseA11y,
+    headConfigRaw: headA11y,
+    changedFiles,
+  });
+
+  const usableKey = signersText !== null && parseAllowedSigners(signersText).eligible.length > 0;
+  if (classification.requiresOwnerProof) {
+    const trigger = classification.reasons.includes("ui-downgrade")
+      ? "ui-downgrade"
+      : "waiver-change";
+    if (!usableKey) {
+      return block("UNVERIFIABLE_APPROVER", "no usable owner key pinned on base; fails closed until OSA B1");
+    }
+    let reviews;
+    try {
+      reviews = JSON.parse(fs.readFileSync(args["reviews-file"], "utf8"));
+    } catch {
+      return block("EVIDENCE_FETCH_FAILED", "reviews payload unreadable; reevaluation will retry");
+    }
+    const shared = { reviews, ctx, signersText, revocationsText };
+    const formA = evaluateFormA(shared);
+    if (formA.ok) {
+      return pass(
+        "a11y-human-review: VERIFIED",
+        `Owner proof verified (${formA.reason}) for ${trigger}.`,
+        `principals: ${formA.detail ?? "n/a"}`,
+      );
+    }
+    const formB = evaluateFormB({ repoDir, baseSha, ...shared });
+    if (formB.ok) {
+      return pass(
+        "a11y-human-review: VERIFIED",
+        `Owner proof verified (${formB.reason}) for ${trigger}.`,
+      );
+    }
+    return combineFormFailures(formA, formB, `no owner proof for ${trigger}`, block);
+  }
+
+  const { matched } = filterChangedFiles(changedFiles, {});
+  if (matched.length === 0) {
+    const why =
+      classification.mode === "ui:false"
+        ? "ui:false with zero front-end filter matches"
+        : "non-UI-only diff";
+    return pass("a11y-human-review: N/A", `N/A — ${why}; no waiver change or downgrade.`);
+  }
+  let reviews;
+  try {
+    reviews = JSON.parse(fs.readFileSync(args["reviews-file"], "utf8"));
+  } catch {
+    return block("EVIDENCE_FETCH_FAILED", "reviews payload unreadable; reevaluation will retry");
+  }
+  if (!usableKey) {
+    return block("UNVERIFIABLE_APPROVER", "no usable owner key pinned on base; fails closed until OSA B1");
+  }
+  const shared = { reviews, ctx, signersText, revocationsText };
+  const formA = evaluateFormA(shared);
+  if (formA.ok) {
+    return pass(
+      "a11y-human-review: VERIFIED",
+      `Owner proof verified (${formA.reason}) for UI-changing diff.`,
+      `principals: ${formA.detail ?? "n/a"}`,
+    );
+  }
+  const formB = evaluateFormB({ repoDir, baseSha, ...shared });
+  if (formB.ok) {
+    return pass(
+      "a11y-human-review: VERIFIED",
+      `Owner proof verified (${formB.reason}) for UI-changing diff.`,
+    );
+  }
+  return combineFormFailures(formA, formB, "UI-changing diff without owner proof", block);
+}
+
+/**
+ * CLI entry: evaluates, writes $GITHUB_OUTPUT + step summary, exits 0 on any
+ * verdict (success or blocking) and 2 only when evaluation itself is unusable.
+ * @param {string[]} argv
+ * @param {number} [nowMs]
+ * @returns {number}
+ */
+export function runCli(argv = process.argv.slice(2), nowMs = Date.now()) {
+  let args;
+  try {
+    args = parseCliArgs(argv);
+  } catch (err) {
+    process.stderr.write(`manual-check: ${err.message}\n`);
+    return 2;
+  }
+  let result;
+  try {
+    result = evaluate(args, nowMs);
+  } catch (err) {
+    process.stderr.write(`manual-check: unusable inputs: ${err.message}\n`);
+    return 2;
+  }
+  const out = [
+    `ok=${result.ok}`,
+    `conclusion=${result.conclusion}`,
+    `head_sha=${result.headSha}`,
+    formatMultilineOutput("check_run_json", JSON.stringify(result.checkRun)),
+  ].join("\n");
+  fs.appendFileSync(args["github-output"], out, "utf8");
+  fs.appendFileSync(args["step-summary"], `${result.summary}\n`, "utf8");
+  return 0;
+}
+
+const invokedAsCli =
+  typeof process !== "undefined" &&
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+if (invokedAsCli) {
+  process.exitCode = runCli();
 }

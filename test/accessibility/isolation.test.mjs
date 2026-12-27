@@ -16,6 +16,7 @@ import {
   sanitizeContainerEnv,
   validateContainerMount,
   verifyBinaryDigest,
+  waitForReadiness,
 } from "../../scripts/accessibility/capture.js";
 import { sha256Bytes, sha256File } from "../../scripts/accessibility/evidence.js";
 
@@ -26,6 +27,31 @@ function makeTempDir(t, prefix = "a11y-isolation-") {
 }
 
 // --- Slice 4: Pre-allocated loopback port & hardened container invocation (A11Y-1.8) ---
+
+test("A11Y-1.5: readiness cannot accept a late response or give each redirect a fresh deadline", async () => {
+  let now = 0;
+  const timeouts = [];
+  const result = await waitForReadiness({
+    waitOnUrl: "http://localhost:4173/start",
+    hostPort: 45678,
+    timeoutMs: 30,
+    nowFn: () => now,
+    httpRequest: (options, respond) => {
+      timeouts.push(options.timeout);
+      const request = new EventEmitter();
+      request.end = () => {
+        now += 20;
+        respond(options.path === "/start"
+          ? { statusCode: 302, headers: { location: "/ready" } }
+          : { statusCode: 200, headers: {} });
+      };
+      return request;
+    },
+  });
+  assert.equal(result.ready, false);
+  assert.equal(result.pollOutcome, "timeout");
+  assert.deepEqual(timeouts, [30, 10]);
+});
 
 test("A11Y-1.8: allocateLoopbackPort allocates an ephemeral loopback TCP port on 127.0.0.1", async () => {
   const port = await allocateLoopbackPort();
@@ -231,7 +257,7 @@ test("A11Y-1.8: buildContainerRunArgs and validateContainerMount fail closed on 
         { source: symMount, target: "/mnt/sym" },
         { gateDir, evidenceRoot, runnerEnv: baseOpts.runnerEnv },
       ),
-    /symlink|forbidden|gate/i,
+    (error) => error.code === "ERR_SYMLINK_MOUNT" && /symlink.*mount/i.test(error.message),
   );
 
   // Dangerous extraArgs rejected
@@ -543,14 +569,14 @@ test("A11Y-1.5 / A11Y-1.7 / A11Y-1.8: tampered driver binary aborts BEFORE conta
     scannerRunner: {
       runAxe: async ({ args }) => {
         timeline.push("scan.axe");
-        fs.writeFileSync(args[args.indexOf("--save") + 1], JSON.stringify([{ url: args[0], violations: [] }]));
+        fs.writeFileSync(path.join(args.dir, args.save), JSON.stringify([{ url: args.url, violations: [] }]));
         return { exitCode: 0, stdout: "", stderr: "" };
       },
-      runLighthouse: async ({ cwd }) => {
+      runLighthouse: async ({ args, cwd }) => {
         timeline.push("scan.lhci");
         const lhDir = path.join(cwd, ".lighthouseci");
         fs.mkdirSync(lhDir, { recursive: true });
-        fs.writeFileSync(path.join(lhDir, "lhr-1.json"), JSON.stringify({ categories: { accessibility: { score: 1 } } }));
+        fs.writeFileSync(path.join(lhDir, "lhr-1.json"), JSON.stringify({ finalDisplayedUrl: args.url, categories: { accessibility: { score: 1 } } }));
         return { exitCode: 0, stdout: "", stderr: "" };
       },
     },
@@ -656,6 +682,7 @@ process.stdout.write(JSON.stringify({
 }));
 `;
   fs.writeFileSync(path.join(workspaceDir, "pr-probe.mjs"), childProbeScript, "utf8");
+  fs.symlinkSync("pr-probe.mjs", path.join(workspaceDir, "entry.mjs"));
 
   const { tools } = makePinnedTools(root);
   const transport = createStubHttpTransport((_req, res) => {
@@ -724,6 +751,7 @@ process.stdout.write(JSON.stringify({
           }
         }
         assert.ok(capturedMountSource, "workspace mount source must be present in dockerArgs");
+        assert.equal(fs.readlinkSync(path.join(capturedMountSource, "entry.mjs")), "pr-probe.mjs");
         const execRes = spawnSync(
           process.execPath,
           [path.join(capturedMountSource, "pr-probe.mjs")],
@@ -739,13 +767,13 @@ process.stdout.write(JSON.stringify({
     },
     scannerRunner: {
       runAxe: async ({ args }) => {
-        fs.writeFileSync(args[args.indexOf("--save") + 1], JSON.stringify([{ url: args[0], violations: [] }]));
+        fs.writeFileSync(path.join(args.dir, args.save), JSON.stringify([{ url: args.url, violations: [] }]));
         return { exitCode: 0, stdout: "", stderr: "" };
       },
-      runLighthouse: async ({ cwd }) => {
+      runLighthouse: async ({ args, cwd }) => {
         const lhDir = path.join(cwd, ".lighthouseci");
         fs.mkdirSync(lhDir, { recursive: true });
-        fs.writeFileSync(path.join(lhDir, "lhr-1.json"), JSON.stringify({ categories: { accessibility: { score: 0.99 } } }));
+        fs.writeFileSync(path.join(lhDir, "lhr-1.json"), JSON.stringify({ finalDisplayedUrl: args.url, categories: { accessibility: { score: 0.99 } } }));
         return { exitCode: 0, stdout: "", stderr: "" };
       },
     },

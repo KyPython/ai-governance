@@ -66,6 +66,15 @@ describe("A11Y-1.5: validateLocalUrl", () => {
     }
   });
 
+  it("A11Y-1.5: diagnostics for malformed URL authorities never echo credentials", () => {
+    for (const url of ["http://user:private-value@localhost:bad/", "http:user:private-value@localhost/"]) {
+      assert.throws(
+        () => validateLocalUrl(url),
+        (err) => err instanceof UrlValidationError && !err.message.includes("private-value"),
+      );
+    }
+  });
+
   it("A11Y-1.5: rejects external hosts, IPv6 loopback, non-standard IPv4 notations, and invalid ports", () => {
     for (const candidate of [
       "http://example.com/",

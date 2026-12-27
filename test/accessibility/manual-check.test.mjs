@@ -1,1855 +1,705 @@
-import { test } from "node:test";
+// Manual-check evaluator tests (Task 33, A11Y-3.3/A11Y-4.1/A11Y-7.2-A11Y-7.5).
+// Covers the nine spec cases plus filter, canonicalization, signers parsing,
+// and fail-closed behavior. Signing uses real `ssh-keygen -Y sign` against
+// throwaway keys generated in a temp directory (OSA-6.4): test keys are
+// labeled, never enrolled, and round-tripped through actual SSHSIG armor so a
+// naive always-accept verifier cannot pass.
+//
+// Requires git + ssh-keygen on PATH (skipped otherwise).
+
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { describe, it } from "node:test";
 
+import { filterChangedFiles } from "../../scripts/accessibility/ui-change-filter.js";
 import {
-  A11Y_REVIEW_NAMESPACE,
-  MAX_REVIEW_TTL_MS,
-  REQUIRED_PROTECTED_SKILL_IDS,
-  SECTION_7_PROCEDURES,
-  canonicalJson,
-  evaluateManualCheck,
+  HUMAN_REVIEW_NAMESPACE,
+  OWNER_LOGIN,
+  canonicalizeRecord,
+  evaluate,
+  extractProofBlocks,
+  parseAllowedSigners,
+  parseRevocations,
+  parseSshSignature,
+  runCli,
+  validateRecord,
+  verifySshsig,
 } from "../../scripts/accessibility/manual-check.js";
 
-const MANUAL_CHECK_CLI_PATH = fileURLToPath(
-  new URL("../../scripts/accessibility/manual-check.js", import.meta.url),
+const HAVE_TOOLS = ["git", "ssh-keygen"].every(
+  (t) => spawnSync("sh", ["-c", `command -v ${t}`], { stdio: "ignore" }).status === 0,
 );
 
+const GIT_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: os.devnull,
+  GIT_CONFIG_SYSTEM: os.devnull,
+  GIT_AUTHOR_NAME: "t",
+  GIT_AUTHOR_EMAIL: "t@t.t",
+  GIT_COMMITTER_NAME: "t",
+  GIT_COMMITTER_EMAIL: "t@t.t",
+};
+
+function sh(cwd, ...args) {
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", env: GIT_ENV }).trim();
+}
+
 /**
- * Create a bare remote + local PR worktree git repository for testing `origin/<base_ref>`
- * classification, waiver changes, UI downgrades, and `.a11y.yml` deletions.
- * Caller must clean up `rootDir` in `finally`.
- *
- * @param {{
- *   baseFiles?: Record<string, string>,
- *   headFiles?: Record<string, string | null>,
- *   branchName?: string
- * }} [options]
+ * Runtime-generated OpenSSH ed25519 public-key body (no key material committed).
+ * @returns {string}
  */
-function createTempGitRepo({
-  baseFiles = {},
-  headFiles = {},
-  branchName = "feat/pr-test",
-} = {}) {
-  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "a11y-manual-repo-"));
-  const remoteDir = path.join(rootDir, "remote.git");
-  const repoDir = path.join(rootDir, "work");
+function makeKeyBody() {
+  const { publicKey } = crypto.generateKeyPairSync("ed25519");
+  const raw = publicKey.export({ format: "der", type: "spki" }).subarray(-32);
+  const framed = (/** @type {Buffer} */ b) =>
+    Buffer.concat([Buffer.from([0, 0, 0, b.length]), b]);
+  return Buffer.concat([framed(Buffer.from("ssh-ed25519")), framed(raw)]).toString("base64");
+}
 
-  const git = (cwd, args) =>
-    execFileSync("git", args, {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-
-  const writeFiles = (files) => {
-    for (const [relPath, content] of Object.entries(files)) {
-      const target = path.join(repoDir, relPath);
-      if (content === null) {
-        fs.rmSync(target, { force: true });
-      } else {
-        fs.mkdirSync(path.dirname(target), { recursive: true });
-        fs.writeFileSync(target, content, "utf8");
-      }
-    }
-  };
-
-  execFileSync("git", ["init", "--bare", "--initial-branch=main", remoteDir], {
-    stdio: ["ignore", "pipe", "pipe"],
+/** Generate a throwaway ed25519 keypair (OSA-6.4); returns { privatePath, publicOpenSsh }. */
+function makeThrowawayKey(dir, name) {
+  const privatePath = path.join(dir, name);
+  execFileSync("ssh-keygen", ["-t", "ed25519", "-f", privatePath, "-N", "", "-C", "a11y-test-key"], {
+    stdio: "ignore",
   });
-  execFileSync("git", ["clone", remoteDir, repoDir], {
-    stdio: ["ignore", "pipe", "pipe"],
+  const publicOpenSsh = fs.readFileSync(`${privatePath}.pub`, "utf8").trim();
+  return { privatePath, publicOpenSsh };
+}
+
+/** Sign bytes with ssh-keygen in the human-review namespace; returns armor text. */
+function sshSign(privatePath, filePath, namespace = HUMAN_REVIEW_NAMESPACE) {
+  execFileSync("ssh-keygen", ["-Y", "sign", "-f", privatePath, "-n", namespace, filePath], {
+    stdio: "ignore",
   });
-
-  git(repoDir, ["config", "user.name", "Test Bot"]);
-  git(repoDir, ["config", "user.email", "test-bot@example.com"]);
-  git(repoDir, ["checkout", "-B", "main"]);
-
-  writeFiles({ "README.md": "# Test Repo\n", ...baseFiles });
-  git(repoDir, ["add", "-A"]);
-  git(repoDir, ["-c", "commit.gpgsign=false", "commit", "-m", "chore: base commit"]);
-  git(repoDir, ["push", "-u", "origin", "main"]);
-  const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
-
-  git(repoDir, ["checkout", "-b", branchName]);
-  writeFiles(headFiles);
-  git(repoDir, ["add", "-A"]);
-  git(repoDir, ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "feat: pr change"]);
-  const headSha = git(repoDir, ["rev-parse", "HEAD"]);
-
-  return { rootDir, remoteDir, repoDir, baseSha, headSha };
+  return fs.readFileSync(`${filePath}.sig`, "utf8");
 }
 
-const VALID_UI_TRUE_YAML = `
-ui: true
-build: "npm run build"
-preview: "npx serve dist -l 4321"
-urls:
-  - "http://localhost:4321/"
-`;
-
-const VALID_UI_FALSE_YAML = `
-ui: false
-rationale: "CLI-only governance tool with no served web UI."
-`;
-
-/**
- * Generate a throwaway Ed25519 keypair and pinned governance directory outside any PR repo
- * using `/usr/bin/ssh-keygen` (`OSA-6.4`). Caller cleans up `gateDir` in `finally`.
- *
- * @param {{ principal?: string, includeNamespaceOption?: boolean, writeAllowedSigners?: boolean }} [opts]
- */
-function createThrowawayGateSetup({
-  principal = "ky-owner",
-  includeNamespaceOption = true,
-  writeAllowedSigners = true,
-} = {}) {
-  const gateDir = fs.mkdtempSync(path.join(os.tmpdir(), "a11y-osa-gate-"));
-  const keyPath = path.join(gateDir, "throwaway_test_ed25519");
-  const keygen = spawnSync(
-    "/usr/bin/ssh-keygen",
-    ["-t", "ed25519", "-N", "", "-q", "-C", "throwaway-test-key", "-f", keyPath],
-    { encoding: "utf8" },
-  );
-  if (keygen.status !== 0) {
-    throw new Error(`ssh-keygen failed: ${keygen.stderr}`);
-  }
-  const pubRaw = fs.readFileSync(`${keyPath}.pub`, "utf8").trim();
-  const [keyType, pubBase64] = pubRaw.split(/\s+/);
-  const pubLine = `${keyType} ${pubBase64}`;
-  const allowedSignersPath = path.join(gateDir, "allowed_signers");
-  const revokedKeysPath = path.join(gateDir, "revoked_keys");
-
-  if (writeAllowedSigners) {
-    const line = includeNamespaceOption
-      ? `${principal} namespaces="${A11Y_REVIEW_NAMESPACE}" ${pubLine}\n`
-      : `${principal} ${pubLine}\n`;
-    fs.writeFileSync(allowedSignersPath, `# Throwaway test key (OSA-6.4)\n${line}`, "utf8");
-  }
-
-  return {
-    gateDir,
-    keyPath,
-    pubLine,
-    principal,
-    allowedSignersPath,
-    revokedKeysPath,
-  };
+/** allowed_signers line for a test key, restricted to our namespace. */
+function signersLine(publicOpenSsh, principals = "KyPython") {
+  const [keyType, keyB64] = publicOpenSsh.split(/\s+/);
+  return `${principals} namespaces="${HUMAN_REVIEW_NAMESPACE}" ${keyType} ${keyB64} a11y-test-key`;
 }
 
-/**
- * Sign a canonical JSON decision record using `/usr/bin/ssh-keygen -Y sign` in `os.tmpdir()`.
- *
- * @param {string} keyPath
- * @param {Record<string, unknown>} record
- * @param {string} [namespace]
- * @returns {{ canonical: string, signature: string }}
- */
-function signCanonicalRecord(keyPath, record, namespace = A11Y_REVIEW_NAMESPACE) {
-  const canonical = canonicalJson(record);
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "a11y-osa-sign-"));
-  try {
-    const payloadPath = path.join(tmpDir, "record.json");
-    fs.writeFileSync(payloadPath, canonical, "utf8");
-    const res = spawnSync(
-      "/usr/bin/ssh-keygen",
-      ["-Y", "sign", "-f", keyPath, "-n", namespace, payloadPath],
-      { encoding: "utf8" },
-    );
-    if (res.status !== 0) {
-      throw new Error(`ssh-keygen -Y sign failed: ${res.stderr}`);
-    }
-    const signature = fs.readFileSync(`${payloadPath}.sig`, "utf8").trim();
-    return { canonical, signature };
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-}
-
-/**
- * Build a standard passing 9-field §7 canonical decision record.
- * @param {Record<string, unknown>} [overrides]
- */
-function buildSampleDecisionRecord(overrides = {}) {
+/** Build a minimal decision record; overrides replace fields. */
+function makeRecord(ctx, overrides = {}) {
   return {
     purpose: "a11y-human-review",
-    repository: "KyPython/visit-taniti",
-    pr: 55,
-    head_sha: "a".repeat(40),
+    repository: ctx.repository,
+    pr: ctx.pr,
+    head_sha: ctx.headSha,
     decision: "approve",
-    checks: {
-      "keyboard-only-pass": { status: "pass", steps: "1-9" },
-      "nvda-voiceover-spot-check": { status: "pass", steps: "1-8" },
-      "visual-media-timing-cognitive-spot-check": { status: "pass", steps: "1-19" },
-      protected_skills: [...REQUIRED_PROTECTED_SKILL_IDS],
-    },
-    issued_at: "2026-12-15T10:00:00Z",
-    expires_at: "2026-12-16T09:00:00Z",
-    nonce: "nonce-128bit-abcdef0123456789",
+    checks: ["ai-governance / policy", "ai-governance / security"],
+    issued_at: new Date(ctx.nowMs - 60_000).toISOString(),
+    expires_at: new Date(ctx.nowMs + 3_600_000).toISOString(),
+    nonce: "test-nonce-001",
     ...overrides,
   };
 }
 
-/**
- * Format a Form (a) PR review body with fenced JSON and SSHSIG armor.
- */
-function formatSignedReviewBody(canonicalOrObj, signature) {
-  const jsonText =
-    typeof canonicalOrObj === "string" ? canonicalOrObj : JSON.stringify(canonicalOrObj, null, 2);
+/** Review body carrying exactly one record + armor block. */
+function reviewBodyWithProof(record, armor) {
   return [
-    "Completed manual WCAG 2.2 Level A verification.",
+    "Owner approval for the accessibility check.",
     "",
-    "```json",
-    jsonText,
+    "```a11y-decision",
+    JSON.stringify(record, null, 2),
     "```",
     "",
-    "```text",
-    signature,
+    "```sshsig",
+    armor.trim(),
     "```",
   ].join("\n");
 }
 
-// --- Slice 1: Trigger, U-2 parameterization, NOT_APPLICABLE, fail-closed checks ---
+const A11Y_UI_FALSE = ["ui: false", 'rationale: "docs-only fixture"'].join("\n") + "\n";
+const A11Y_UI_TRUE = ["ui: true", "build: make site", 'preview: "npm start"', "urls:", "  - http://localhost:3000/"].join("\n") + "\n";
 
-test("A11Y-7.4: resolves NOT_APPLICABLE when ui:false has non-UI diff and no waiver/downgrade/deletion", () => {
-  const { rootDir, repoDir, headSha } = createTempGitRepo({
-    baseFiles: {
-      ".a11y.yml": VALID_UI_FALSE_YAML,
-      "src/cli.js": "export const x = 1;\n",
-    },
-    headFiles: {
-      "src/cli.js": "export const x = 2;\n",
-      "docs/guide.md": "# Updated guide\n",
-    },
+/**
+ * Populate dir as an evidence repo: base commit (a11y config + baseFiles),
+ * head commit (headFiles on top), refs refs/remotes/origin/main and
+ * refs/remotes/pr/head. Caller owns dir lifecycle. Returns { baseSha, headSha }.
+ */
+function makeEvidenceRepo(dir, { baseA11y = A11Y_UI_FALSE, headA11y = null, baseFiles = {}, headFiles = {} } = {}) {
+  sh(dir, "init", "-q");
+  const put = (files) => {
+    for (const [rel, text] of Object.entries(files)) {
+      fs.mkdirSync(path.join(dir, path.dirname(rel)), { recursive: true });
+      fs.writeFileSync(path.join(dir, rel), text);
+    }
+  };
+  put({ ".a11y.yml": baseA11y, ...baseFiles });
+  sh(dir, "add", "-A");
+  sh(dir, "commit", "-qm", "base");
+  const baseSha = sh(dir, "rev-parse", "HEAD");
+  put({ ".a11y.yml": headA11y ?? baseA11y, ...headFiles });
+  sh(dir, "add", "-A");
+  const status = execFileSync("git", ["-C", dir, "status", "--porcelain"], {
+    encoding: "utf8",
+    env: GIT_ENV,
+  }).trim();
+  if (status !== "") sh(dir, "commit", "-qm", "head");
+  const headSha = sh(dir, "rev-parse", "HEAD");
+  sh(dir, "update-ref", "refs/remotes/origin/main", baseSha);
+  sh(dir, "update-ref", "refs/remotes/pr/head", headSha);
+  return { baseSha, headSha };
+}
+
+/** Fresh temp dir removed after the test. */
+function tempDir(t) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "manual-check-test-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+const NOW = Date.now();
+const CTX = { repository: "KyPython/ai-governance", pr: 7 };
+
+function evalArgs(dir, headSha, { reviews = [], pr = CTX.pr } = {}) {
+  const reviewsFile = path.join(dir, "reviews.json");
+  fs.writeFileSync(reviewsFile, JSON.stringify(reviews));
+  const outFile = path.join(dir, "github-output.txt");
+  const summaryFile = path.join(dir, "step-summary.md");
+  fs.writeFileSync(outFile, "");
+  fs.writeFileSync(summaryFile, "");
+  return {
+    "repo-dir": dir,
+    "base-ref": "main",
+    "head-ref": "refs/remotes/pr/head",
+    repository: CTX.repository,
+    pr: String(pr),
+    "head-sha": headSha,
+    "pr-author": "someone",
+    actor: "someone",
+    "reviews-file": reviewsFile,
+    "github-output": outFile,
+    "step-summary": summaryFile,
+  };
+}
+
+function approvalReview(headSha, body, overrides = {}) {
+  return {
+    id: 101,
+    user: { login: OWNER_LOGIN },
+    state: "APPROVED",
+    commit_id: headSha,
+    submitted_at: new Date(NOW - 30_000).toISOString(),
+    body,
+    ...overrides,
+  };
+}
+
+/** Sign a record with a throwaway key; returns { canonical, armor }. */
+function signRecord(keysDir, privatePath, record, namespace = HUMAN_REVIEW_NAMESPACE) {
+  const canonical = canonicalizeRecord(record);
+  const msgFile = path.join(keysDir, `msg-${record.nonce}.json`);
+  fs.writeFileSync(msgFile, canonical);
+  const armor = sshSign(privatePath, msgFile, namespace);
+  return { canonical, armor };
+}
+
+/** Base commit files enrolling one test key (never on main; temp repos only). */
+function signerBaseFiles(publicOpenSsh, revocations = "") {
+  return {
+    ".a11y-allowed-signers": `${signersLine(publicOpenSsh)}\n`,
+    ".a11y-revocations": revocations,
+  };
+}
+
+describe("Task 31: UI-change path filter (confirmed U-2 pattern)", () => {
+  it("matches front-end extensions case-insensitively", () => {
+    const { uiChanging, matched } = filterChangedFiles(["site/Index.HTML", "src/app.ts", "a/b/c.vue"]);
+    assert.equal(uiChanging, true);
+    assert.deepEqual(matched, ["site/Index.HTML", "src/app.ts", "a/b/c.vue"]);
   });
 
-  try {
-    const res = evaluateManualCheck({
-      repoDir,
-      baseRef: "main",
-      headRef: "HEAD",
-      repository: "KyPython/ai-governance",
-      pr: 101,
-      headSha,
-    });
+  it("ignores docs, backend, and config paths", () => {
+    const { uiChanging, matched } = filterChangedFiles([
+      "docs/notes.md",
+      "src/server.py",
+      "scripts/check.sh",
+      ".github/workflows/x.yml",
+    ]);
+    assert.equal(uiChanging, false);
+    assert.deepEqual(matched, []);
+  });
 
-    assert.equal(res.ok, true);
-    assert.equal(res.passed, true);
-    assert.equal(res.required, false);
-    assert.equal(res.requiresReview, false);
-    assert.equal(res.status, "NOT_APPLICABLE");
-    assert.equal(res.code, "NOT_APPLICABLE");
-    assert.equal(res.verdict, "na");
-    assert.equal(res.conclusion, "success");
-    assert.equal(res.checkRun.name, "a11y-human-review");
-    assert.equal(res.checkRun.status, "completed");
-    assert.equal(res.checkRun.conclusion, "success");
-  } finally {
-    fs.rmSync(rootDir, { recursive: true, force: true });
-  }
+  it("matches configured serving prefixes and normalizes separators", () => {
+    const { uiChanging, matched } = filterChangedFiles(["public\\\\logo.png", "./public/app.bin"], {
+      servingPaths: ["public/"],
+    });
+    assert.equal(uiChanging, true);
+    assert.deepEqual(matched, ["public/logo.png", "public/app.bin"]);
+  });
+
+  it("skips empties, non-strings, and duplicates", () => {
+    const { uiChanging, matched } = filterChangedFiles(["", null, "a.js", "a.js", 42]);
+    assert.equal(uiChanging, true);
+    assert.deepEqual(matched, ["a.js"]);
+  });
+
+  it("matches across newlines and normalizes mixed-case serving prefixes", () => {
+    const { matched } = filterChangedFiles(["site/a\nb/app.html"]);
+    assert.deepEqual(matched, ["site/a\nb/app.html"]);
+    const { uiChanging } = filterChangedFiles(["Public/logo.png"], { servingPaths: ["Public/"] });
+    assert.equal(uiChanging, true);
+  });
 });
 
-test("A11Y-7.4: resolves NOT_APPLICABLE for ui:true when U-2 detector reports uiChanged=false and no waiver/downgrade", () => {
-  const resBoolean = evaluateManualCheck({
-    mode: "ui:true",
-    baseMode: "ui:true",
-    uiChanged: false,
-    changedFiles: ["docs/README.md", ".github/workflows/ci.yml"],
-    repository: "KyPython/visit-taniti",
-    pr: 42,
-    headSha: "a".repeat(40),
-  });
-  assert.equal(resBoolean.ok, true);
-  assert.equal(resBoolean.passed, true);
-  assert.equal(resBoolean.required, false);
-  assert.equal(resBoolean.status, "NOT_APPLICABLE");
-  assert.equal(resBoolean.verdict, "na");
-  assert.equal(resBoolean.conclusion, "success");
-
-  let receivedFiles = null;
-  const resDetector = evaluateManualCheck({
-    mode: "ui:true",
-    baseMode: "ui:true",
-    changedFiles: ["docs/CHANGELOG.md"],
-    uiChangeDetector: ({ changedFiles }) => {
-      receivedFiles = changedFiles;
-      return { uiChanged: false, matchedFiles: [] };
-    },
-    repository: "KyPython/visit-taniti",
-    pr: 43,
-    headSha: "b".repeat(40),
-  });
-  assert.deepEqual(receivedFiles, ["docs/CHANGELOG.md"]);
-  assert.equal(resDetector.ok, true);
-  assert.equal(resDetector.status, "NOT_APPLICABLE");
-});
-
-test("A11Y-7.4 / A11Y-7.5: fails closed on mode=undeclared and when mode=ui:true omits uiChanged", () => {
-  const undeclared = evaluateManualCheck({
-    mode: "undeclared",
-    uiChanged: false,
-    repository: "KyPython/visit-taniti",
-    pr: 44,
-    headSha: "c".repeat(40),
-  });
-  assert.equal(undeclared.ok, false);
-  assert.equal(undeclared.passed, false);
-  assert.equal(undeclared.code, "UNDECLARED_CONFIG");
-  assert.notEqual(undeclared.conclusion, "success");
-
-  const missingUiChanged = evaluateManualCheck({
-    mode: "ui:true",
-    baseMode: "ui:true",
-    repository: "KyPython/visit-taniti",
-    pr: 45,
-    headSha: "d".repeat(40),
-  });
-  assert.equal(missingUiChanged.ok, false);
-  assert.equal(missingUiChanged.passed, false);
-  assert.equal(missingUiChanged.requiresReview, true);
-  assert.equal(missingUiChanged.code, "UI_CHANGE_STATUS_UNKNOWN");
-  assert.notEqual(missingUiChanged.conclusion, "success");
-
-  const missingUiFalseFiles = evaluateManualCheck({
-    mode: "ui:false",
-    baseMode: "ui:false",
-    repository: "KyPython/ai-governance",
-    pr: 46,
-    headSha: "d".repeat(40),
-  });
-  assert.equal(missingUiFalseFiles.ok, false);
-  assert.equal(missingUiFalseFiles.passed, false);
-  assert.equal(missingUiFalseFiles.code, "UI_CHANGE_STATUS_UNKNOWN");
-  assert.notEqual(missingUiFalseFiles.conclusion, "success");
-});
-
-test("A11Y-3.3 / A11Y-4.1: requires review on .a11y-exempt.yml edits, ui:true->ui:false downgrade, and .a11y.yml deletion even on non-UI diffs", () => {
-  // 1. .a11y-exempt.yml modified on ui:false repo
-  const exemptCase = createTempGitRepo({
-    baseFiles: {
-      ".a11y.yml": VALID_UI_FALSE_YAML,
-      ".a11y-exempt.yml": "exemptions: []\n",
-    },
-    headFiles: {
-      ".a11y-exempt.yml": "# touched\nexemptions: []\n",
-    },
-  });
-  try {
-    const res = evaluateManualCheck({
-      repoDir: exemptCase.repoDir,
-      baseRef: "main",
-      headRef: "HEAD",
-      repository: "KyPython/ai-governance",
-      pr: 201,
-      headSha: exemptCase.headSha,
-      uiChanged: false,
-    });
-    assert.equal(res.ok, false);
-    assert.equal(res.requiresReview, true);
-    assert.equal(res.required, true);
-    assert.ok(res.reasons.includes("exempt-file-changed"));
-    assert.equal(res.code, "UNVERIFIABLE_APPROVER");
-  } finally {
-    fs.rmSync(exemptCase.rootDir, { recursive: true, force: true });
-  }
-
-  // 2. ui:true -> ui:false downgrade on docs-only/config PR
-  const downgradeCase = createTempGitRepo({
-    baseFiles: { ".a11y.yml": VALID_UI_TRUE_YAML },
-    headFiles: { ".a11y.yml": VALID_UI_FALSE_YAML },
-  });
-  try {
-    const res = evaluateManualCheck({
-      repoDir: downgradeCase.repoDir,
-      baseRef: "main",
-      headRef: "HEAD",
-      repository: "KyPython/visit-taniti",
-      pr: 202,
-      headSha: downgradeCase.headSha,
-      uiChanged: false,
-    });
-    assert.equal(res.ok, false);
-    assert.equal(res.requiresReview, true);
-    assert.ok(res.reasons.includes("ui-downgrade"));
-    assert.equal(res.code, "UNVERIFIABLE_APPROVER");
-  } finally {
-    fs.rmSync(downgradeCase.rootDir, { recursive: true, force: true });
-  }
-
-  // 3. .a11y.yml deletion checked against origin/<base_ref>
-  const deletedCase = createTempGitRepo({
-    baseFiles: { ".a11y.yml": VALID_UI_FALSE_YAML },
-    headFiles: { ".a11y.yml": null },
-  });
-  try {
-    const res = evaluateManualCheck({
-      repoDir: deletedCase.repoDir,
-      baseRef: "main",
-      headRef: "HEAD",
-      repository: "KyPython/ai-governance",
-      pr: 203,
-      headSha: deletedCase.headSha,
-      uiChanged: false,
-    });
-    assert.equal(res.ok, false);
-    assert.equal(res.requiresReview, true);
-    assert.ok(res.reasons.includes("a11y-config-deleted"));
-    assert.notEqual(res.status, "NOT_APPLICABLE");
-  } finally {
-    fs.rmSync(deletedCase.rootDir, { recursive: true, force: true });
-  }
-});
-
-test("A11Y-7.4: ui:false touching web-serving files triggers manual review instead of NOT_APPLICABLE", () => {
-  const { rootDir, repoDir, headSha } = createTempGitRepo({
-    baseFiles: { ".a11y.yml": VALID_UI_FALSE_YAML },
-    headFiles: { "src/pages/Home.tsx": "export function Home() { return <main />; }\n" },
+describe("Task 32 internals: canonicalization, signers, armor", () => {
+  it("canonicalizes with bytewise-sorted keys and compact separators", () => {
+    assert.equal(canonicalizeRecord({ b: 1, a: [1, 2] }), '{"a":[1,2],"b":1}');
   });
 
-  try {
-    const res = evaluateManualCheck({
-      repoDir,
-      baseRef: "main",
-      headRef: "HEAD",
-      repository: "KyPython/ai-governance",
-      pr: 204,
-      headSha,
-    });
-    assert.equal(res.ok, false);
-    assert.equal(res.requiresReview, true);
-    assert.notEqual(res.status, "NOT_APPLICABLE");
-    assert.equal(res.code, "UNVERIFIABLE_APPROVER");
-  } finally {
-    fs.rmSync(rootDir, { recursive: true, force: true });
-  }
-});
-
-test("A11Y-7.3 / A11Y-7.4: default U-2 filter wiring passes repository mode (ui:true fails closed on unmatched files; ui:false keeps backend N/A)", () => {
-  const base = { repository: "KyPython/ai-governance", pr: 205, headSha: "d".repeat(40) };
-
-  // ui:false: backend/CLI files matching zero UI-change filter paths stay N/A
-  const uiFalseBackend = evaluateManualCheck({
-    ...base,
-    mode: "ui:false",
-    baseMode: "ui:false",
-    changedFiles: ["server.js", "src/index.ts", "package.json", "scripts/tool.py"],
+  it("rejects keys without the pinned namespace (OSA-2.2)", () => {
+    const noNs = `KyPython ssh-ed25519 ${makeKeyBody()} test`;
+    const { eligible, ineligible } = parseAllowedSigners(`${noNs}\nnot-a-key\n`);
+    assert.equal(eligible.length, 0);
+    assert.equal(ineligible, 2);
   });
-  assert.equal(uiFalseBackend.status, "NOT_APPLICABLE");
-  assert.equal(uiFalseBackend.conclusion, "success");
 
-  // ui:false: positive UI matches (public/**, and case-variant front-end files caught by
-  // the web-serving drift union) still require review
-  for (const file of ["public/robots.txt", "Public/Index.HTML", "docs/index.html"]) {
-    const res = evaluateManualCheck({
-      ...base,
-      mode: "ui:false",
-      baseMode: "ui:false",
-      changedFiles: [file],
-    });
-    assert.equal(res.requiresReview, true, `Expected review for ${file} in ui:false`);
-    assert.notEqual(res.status, "NOT_APPLICABLE");
-  }
-
-  // ui:true: the same backend files fail closed into review
-  const uiTrueBackend = evaluateManualCheck({
-    ...base,
-    mode: "ui:true",
-    baseMode: "ui:true",
-    changedFiles: ["server.js", "docs/guide.md"],
+  it("rejects namespaced keys not enrolled for the owner (OSA-3.2)", () => {
+    const body = makeKeyBody();
+    const other = `someone-else namespaces="ai-governance-a11y-review@v1" ssh-ed25519 ${body} x`;
+    const res = parseAllowedSigners(`${other}\n* namespaces="ai-governance-a11y-review@v1" ssh-ed25519 ${body} y\n`);
+    assert.equal(res.eligible.length, 1);
+    assert.equal(res.eligible[0].principals, "*");
+    assert.equal(res.ineligible, 1);
   });
-  assert.equal(uiTrueBackend.requiresReview, true);
-  assert.equal(uiTrueBackend.code, "UNVERIFIABLE_APPROVER");
 
-  // Whitespace-padded or over-long paths fail closed rather than being trimmed
-  for (const changedFiles of [["docs/guide.md "], ["a".repeat(1025)]]) {
-    const res = evaluateManualCheck({ ...base, mode: "ui:true", baseMode: "ui:true", changedFiles });
-    assert.equal(res.ok, false);
-    assert.equal(res.code, "UI_CHANGE_STATUS_UNKNOWN");
-  }
-});
-
-// --- Slice 2: Pinned Signer Custody & UNVERIFIABLE_APPROVER Fail-Closed (A11Y-7.2, A11Y-7.5) ---
-
-test("A11Y-7.5 / A11Y-7.2: missing, comments-only, malformed, or unconfigured allowed_signers fails closed as UNVERIFIABLE_APPROVER", () => {
-  const emptyGateDir = fs.mkdtempSync(path.join(os.tmpdir(), "a11y-empty-gate-"));
-  try {
-    // Missing allowed_signers file
-    const missingRes = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: emptyGateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 301,
-      headSha: "e".repeat(40),
-      reviews: [
-        {
-          id: 1,
-          user: { login: "KyPython" },
-          state: "APPROVED",
-          commit_id: "e".repeat(40),
-          body: "LGTM",
-        },
-      ],
-    });
-    assert.equal(missingRes.ok, false);
-    assert.equal(missingRes.status, "UNVERIFIABLE_APPROVER");
-    assert.equal(missingRes.code, "UNVERIFIABLE_APPROVER");
-    assert.match(missingRes.remediation, /PR-branch|main/i);
-    assert.match(missingRes.remediation, /B1/i);
-
-    // Comments-only allowed_signers (pre-B1 placeholder state)
-    const commentsSigners = path.join(emptyGateDir, "allowed_signers");
-    fs.writeFileSync(commentsSigners, "# No keys enrolled until OSA B1\n   \n", "utf8");
-    const commentsRes = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      allowedSignersPath: commentsSigners,
-      repository: "KyPython/visit-taniti",
-      pr: 302,
-      headSha: "e".repeat(40),
-    });
-    assert.equal(commentsRes.ok, false);
-    assert.equal(commentsRes.code, "UNVERIFIABLE_APPROVER");
-
-    // Malformed entry (not a valid OpenSSH signer line)
-    fs.writeFileSync(commentsSigners, "ky-owner invalid-line-no-key\n", "utf8");
-    const malformedRes = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      allowedSignersPath: commentsSigners,
-      repository: "KyPython/visit-taniti",
-      pr: 303,
-      headSha: "e".repeat(40),
-    });
-    assert.equal(malformedRes.ok, false);
-    assert.equal(malformedRes.code, "UNVERIFIABLE_APPROVER");
-  } finally {
-    fs.rmSync(emptyGateDir, { recursive: true, force: true });
-  }
-});
-
-test("A11Y-7.2 / A11Y-7.5: refuses symlinked allowed_signers and any key file inside untrusted PR workspace", () => {
-  const { rootDir, repoDir, headSha } = createTempGitRepo({
-    baseFiles: { ".a11y.yml": VALID_UI_TRUE_YAML },
+  it("splits revocations into revoked keys and revoked nonces (OSA-5.1)", () => {
+    const keyB64 = makeKeyBody();
+    const { keys, nonces } = parseRevocations(`${keyB64}\ntest-nonce-001\n# comment\nnot a key line here\n`);
+    assert.ok(keys.has(keyB64));
+    assert.ok(nonces.has("test-nonce-001"));
+    assert.equal(nonces.size, 1);
   });
-  const gate = createThrowawayGateSetup();
 
-  try {
-    // 1. PR-branch key inside repoDir must be rejected as untrusted
-    const prBranchSigners = path.join(repoDir, ".a11y", "allowed_signers");
-    fs.mkdirSync(path.dirname(prBranchSigners), { recursive: true });
-    fs.copyFileSync(gate.allowedSignersPath, prBranchSigners);
-
-    const inWorkspaceRes = evaluateManualCheck({
-      repoDir,
-      baseRef: "main",
-      headRef: "HEAD",
-      uiChanged: true,
-      allowedSignersPath: prBranchSigners,
-      repository: "KyPython/visit-taniti",
-      pr: 304,
-      headSha,
-    });
-    assert.equal(inWorkspaceRes.ok, false);
-    assert.equal(inWorkspaceRes.code, "UNVERIFIABLE_APPROVER");
-    assert.match(inWorkspaceRes.reason, /PR workspace|untrusted/i);
-
-    // 2. Symlinked allowed_signers outside repoDir must be rejected
-    const symlinkSigners = path.join(gate.gateDir, "symlink_allowed_signers");
-    fs.symlinkSync(gate.allowedSignersPath, symlinkSigners);
-    const symlinkRes = evaluateManualCheck({
-      repoDir,
-      baseRef: "main",
-      headRef: "HEAD",
-      uiChanged: true,
-      allowedSignersPath: symlinkSigners,
-      repository: "KyPython/visit-taniti",
-      pr: 305,
-      headSha,
-    });
-    assert.equal(symlinkRes.ok, false);
-    assert.equal(symlinkRes.code, "UNVERIFIABLE_APPROVER");
-
-    // 3. Valid pinned allowed_signers outside repoDir advances past UNVERIFIABLE_APPROVER to OWNER_SIGNATURE_MISSING
-    const pinnedNoSigRes = evaluateManualCheck({
-      repoDir,
-      baseRef: "main",
-      headRef: "HEAD",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 306,
-      headSha,
-    });
-    assert.equal(pinnedNoSigRes.ok, false);
-    assert.equal(pinnedNoSigRes.code, "OWNER_SIGNATURE_MISSING");
-  } finally {
-    fs.rmSync(rootDir, { recursive: true, force: true });
-    fs.rmSync(gate.gateDir, { recursive: true, force: true });
-  }
-});
-
-// --- Slice 3: Canonical §7 / OSA Crypto Verification, Form (a)/(b), Volatility & Stateless Reevaluation ---
-
-test("A11Y-7.2 / A11Y-7.3: Form (a) current @KyPython approving review with real OpenSSH signature passes and tolerates volatile review.id changes", () => {
-  const { rootDir, repoDir, headSha } = createTempGitRepo({
-    baseFiles: { ".a11y.yml": VALID_UI_TRUE_YAML },
-    headFiles: { "src/App.tsx": "export function App() { return <button>Go</button>; }\n" },
+  it("rejects malformed armor and tampered messages", () => {
+    assert.throws(() => parseSshSignature("not armor"), /SSHSIG armor/);
+    const fakeKey = Buffer.alloc(32, 7);
+    assert.equal(verifySshsig("-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----", fakeKey, "{}"), false);
   });
-  const gate = createThrowawayGateSetup({ principal: "ky-owner" });
 
-  try {
-    const record = buildSampleDecisionRecord({
-      repository: "KyPython/visit-taniti",
-      pr: 55,
-      head_sha: headSha,
-      issued_at: "2026-12-15T10:00:00Z",
-      expires_at: "2026-12-16T09:00:00Z",
-    });
-    const { signature } = signCanonicalRecord(gate.keyPath, record);
-    const bodyPretty = formatSignedReviewBody(record, signature);
+  it("requires exactly one record and one armor block", () => {
+    assert.throws(() => extractProofBlocks("no blocks here"), /no proof blocks/);
+    const two = "```a11y-decision\n{}\n```\n```a11y-decision\n{}\n```\n```sshsig\nX\n```";
+    assert.throws(() => extractProofBlocks(two), /exactly one/);
+  });
 
-    const res1 = evaluateManualCheck({
-      repoDir,
-      baseRef: "main",
-      headRef: "HEAD",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 55,
-      headSha,
-      now: "2026-12-15T12:00:00Z",
-      reviews: [
-        {
-          id: 1001,
-          user: { login: "KyPython" },
-          state: "APPROVED",
-          commit_id: headSha,
-          submitted_at: "2026-12-15T10:05:00Z",
-          body: bodyPretty,
-        },
-      ],
-    });
-
-    assert.equal(res1.ok, true);
-    assert.equal(res1.passed, true);
-    assert.equal(res1.status, "VERIFIED");
-    assert.equal(res1.code, "VERIFIED");
-    assert.equal(res1.verdict, "pass");
-    assert.equal(res1.conclusion, "success");
-    assert.equal(res1.signerPrincipal, "ky-owner");
-    assert.match(res1.keyFingerprint ?? "", /^SHA256:/);
-    assert.equal(res1.evidenceForm, "github-review");
-    assert.equal(res1.checkRun.conclusion, "success");
-    assert.match(res1.reason, /signature verified against the key pinned on main/i);
-    assert.doesNotMatch(res1.reason, /owner-authenticated|verified human approval/i);
-
-    // Editing/resubmitting review with a different GitHub review.id, submitted_at, or A11Y armor wrapper stays valid on same head_sha
-    const wrappedBody = [
-      "-----BEGIN A11Y REVIEW SIGNATURE-----",
-      JSON.stringify(record),
-      signature,
-      "-----END A11Y REVIEW SIGNATURE-----",
-    ].join("\n");
-
-    const res2 = evaluateManualCheck({
-      repoDir,
-      baseRef: "main",
-      headRef: "HEAD",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 55,
-      headSha,
-      now: "2026-12-15T14:00:00Z",
-      reviews: [
-        {
-          id: 999999,
-          user: { login: "KyPython" },
-          state: "APPROVED",
-          commit_id: headSha,
-          submitted_at: "2026-12-15T13:59:00Z",
-          body: wrappedBody,
-        },
-      ],
-    });
-
-    assert.equal(res2.ok, true);
-    assert.equal(res2.status, "VERIFIED");
-    assert.equal(res2.conclusion, "success");
-    assert.equal(res2.signerPrincipal, "ky-owner");
-  } finally {
-    fs.rmSync(rootDir, { recursive: true, force: true });
-    fs.rmSync(gate.gateDir, { recursive: true, force: true });
-  }
-});
-
-test("A11Y-7.2: Form (b) out-of-band signed artifact passes with matching evidence digest and fails on tampered digest or symlink", () => {
-  const gate = createThrowawayGateSetup({ principal: "ky-owner" });
-  const artifactDir = fs.mkdtempSync(path.join(os.tmpdir(), "a11y-oob-artifact-"));
-
-  try {
-    const headSha = "f".repeat(40);
-    const record = buildSampleDecisionRecord({
-      repository: "KyPython/visit-taniti",
-      pr: 77,
-      head_sha: headSha,
-      issued_at: "2026-12-15T10:00:00Z",
-      expires_at: "2026-12-16T09:00:00Z",
-    });
-    const { canonical, signature } = signCanonicalRecord(gate.keyPath, record);
-    const digest = `sha256:${crypto.createHash("sha256").update(canonical, "utf8").digest("hex")}`;
-
-    const artifactPath = path.join(artifactDir, "a11y-review-artifact.json");
-    fs.writeFileSync(
-      artifactPath,
-      JSON.stringify({ record, signature, evidence_digest: digest }, null, 2),
-      "utf8",
-    );
-
-    const passRes = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 77,
-      headSha,
-      now: "2026-12-15T11:00:00Z",
-      artifactPath,
-    });
-    assert.equal(passRes.ok, true);
-    assert.equal(passRes.status, "VERIFIED");
-    assert.equal(passRes.conclusion, "success");
-    assert.equal(passRes.evidenceForm, "signed-artifact");
-    assert.equal(passRes.evidenceDigest, digest);
-
-    // Tampered digest fails closed
-    const badDigestRes = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 77,
-      headSha,
-      now: "2026-12-15T11:00:00Z",
-      artifact: { record, signature, evidence_digest: `sha256:${"0".repeat(64)}` },
-    });
-    assert.equal(badDigestRes.ok, false);
-    assert.notEqual(badDigestRes.conclusion, "success");
-
-    // Symlinked artifactPath fails closed
-    const symlinkArtifact = path.join(artifactDir, "symlink-artifact.json");
-    fs.symlinkSync(artifactPath, symlinkArtifact);
-    const symlinkRes = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 77,
-      headSha,
-      now: "2026-12-15T11:00:00Z",
-      artifactPath: symlinkArtifact,
-    });
-    assert.equal(symlinkRes.ok, false);
-    assert.notEqual(symlinkRes.conclusion, "success");
-  } finally {
-    fs.rmSync(gate.gateDir, { recursive: true, force: true });
-    fs.rmSync(artifactDir, { recursive: true, force: true });
-  }
-});
-
-test("A11Y-3.3 / A11Y-7.3: stateless reevaluation transitions blocking -> success -> blocking on dismissal or new commit", () => {
-  const gate = createThrowawayGateSetup({ principal: "ky-owner" });
-  try {
-    const sha1 = "1".repeat(40);
-    const sha2 = "2".repeat(40);
-    const record1 = buildSampleDecisionRecord({
-      repository: "KyPython/visit-taniti",
-      pr: 88,
-      head_sha: sha1,
-      issued_at: "2026-12-15T10:00:00Z",
-      expires_at: "2026-12-16T09:00:00Z",
-    });
-    const { signature: sig1 } = signCanonicalRecord(gate.keyPath, record1);
-    const body1 = formatSignedReviewBody(record1, sig1);
-
-    // 1. Initially blocking (missing signature)
-    const step1 = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 88,
-      headSha: sha1,
-      now: "2026-12-15T11:00:00Z",
-      reviews: [],
-    });
-    assert.equal(step1.ok, false);
-    assert.equal(step1.code, "OWNER_SIGNATURE_MISSING");
-
-    // 2. Same head_sha receives valid @KyPython signed review -> success
-    const step2 = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 88,
-      headSha: sha1,
-      now: "2026-12-15T11:05:00Z",
-      reviews: [
-        { id: 10, user: { login: "KyPython" }, state: "APPROVED", commit_id: sha1, body: body1 },
-      ],
-    });
-    assert.equal(step2.ok, true);
-    assert.equal(step2.conclusion, "success");
-
-    // 3. Review dismissed at same head_sha -> reverts to blocking
-    const step3 = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 88,
-      headSha: sha1,
-      now: "2026-12-15T11:10:00Z",
-      reviews: [
-        { id: 10, user: { login: "KyPython" }, state: "DISMISSED", dismissed: true, commit_id: sha1, body: body1 },
-      ],
-    });
-    assert.equal(step3.ok, false);
-    assert.equal(step3.code, "OWNER_SIGNATURE_MISSING");
-    assert.notEqual(step3.conclusion, "success");
-
-    // 4. New commit (sha2) invalidates stale sha1 review even if undismissed -> reverts to blocking
-    const step4 = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 88,
-      headSha: sha2,
-      now: "2026-12-15T11:15:00Z",
-      reviews: [
-        { id: 10, user: { login: "KyPython" }, state: "APPROVED", commit_id: sha1, body: body1 },
-      ],
-    });
-    assert.equal(step4.ok, false);
-    assert.equal(step4.code, "OWNER_SIGNATURE_WRONG_SUBJECT");
-    assert.notEqual(step4.conclusion, "success");
-  } finally {
-    fs.rmSync(gate.gateDir, { recursive: true, force: true });
-  }
-});
-
-// --- Slice 4: Reject, Tamper, Subject, Expiry/TTL, Replay, Revocation, Checks, Roles & Non-Self-Approval ---
-
-test("A11Y-7.2 / A11Y-7.3: validly signed decision='reject' fails closed even when a signed approve also exists", () => {
-  const gate = createThrowawayGateSetup({ principal: "ky-owner" });
-  try {
-    const headSha = "3".repeat(40);
-    const approveRec = buildSampleDecisionRecord({
-      repository: "KyPython/visit-taniti",
-      pr: 91,
-      head_sha: headSha,
-      decision: "approve",
-      nonce: "nonce-approve-1",
-    });
-    const rejectRec = buildSampleDecisionRecord({
-      repository: "KyPython/visit-taniti",
-      pr: 91,
-      head_sha: headSha,
-      decision: "reject",
-      nonce: "nonce-reject-1",
-    });
-    const { signature: approveSig } = signCanonicalRecord(gate.keyPath, approveRec);
-    const { signature: rejectSig } = signCanonicalRecord(gate.keyPath, rejectRec);
-
-    const approveReview = {
-      id: 1,
-      user: { login: "KyPython" },
-      state: "APPROVED",
-      commit_id: headSha,
-      submitted_at: "2026-12-15T10:05:00Z",
-      body: formatSignedReviewBody(approveRec, approveSig),
-    };
-    const rejectReview = {
-      id: 2,
-      user: { login: "KyPython" },
-      state: "CHANGES_REQUESTED",
-      commit_id: headSha,
-      submitted_at: "2026-12-15T10:10:00Z",
-      body: formatSignedReviewBody(rejectRec, rejectSig),
-    };
-
-    const singleReject = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 91,
-      headSha,
-      now: "2026-12-15T11:00:00Z",
-      reviews: [rejectReview],
-    });
-    assert.equal(singleReject.ok, false);
-    assert.equal(singleReject.code, "OWNER_DECISION_REJECTED");
-    assert.notEqual(singleReject.conclusion, "success");
-
-    const approvePlusReject = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 91,
-      headSha,
-      now: "2026-12-15T11:00:00Z",
-      reviews: [approveReview, rejectReview],
-    });
-    assert.equal(approvePlusReject.ok, false);
-    assert.equal(approvePlusReject.code, "OWNER_DECISION_REJECTED");
-
-    // Dismissed reject review does not block valid approve review
-    const dismissedReject = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 91,
-      headSha,
-      now: "2026-12-15T11:00:00Z",
-      reviews: [approveReview, { ...rejectReview, state: "DISMISSED", dismissed: true }],
-    });
-    assert.equal(dismissedReject.ok, true);
-    assert.equal(dismissedReject.conclusion, "success");
-  } finally {
-    fs.rmSync(gate.gateDir, { recursive: true, force: true });
-  }
-});
-
-test("A11Y-7.2 / A11Y-7.3 / A11Y-7.5: unsigned GitHub approvals, PR-body YAML, checkboxes, and plain comments never satisfy check", () => {
-  const gate = createThrowawayGateSetup({ principal: "ky-owner" });
-  try {
-    const headSha = "4".repeat(40);
-    const unsignedRecord = buildSampleDecisionRecord({
-      repository: "KyPython/visit-taniti",
-      pr: 92,
-      head_sha: headSha,
-    });
-
+  it("validates record bindings, lifetime, and nonce", () => {
+    const ctx = { ...CTX, headSha: "a".repeat(40), nowMs: NOW };
+    const good = makeRecord(ctx);
+    assert.equal(validateRecord(good, ctx).ok, true);
     const cases = [
-      {
-        label: "unsigned @KyPython GitHub APPROVED",
-        reviews: [{ id: 1, user: { login: "KyPython" }, state: "APPROVED", commit_id: headSha, body: "LGTM!" }],
-      },
-      {
-        label: "PR-body YAML + checkboxes",
-        prBody: "---\na11y_approved: true\napprover: KyPython\n---\n- [x] Keyboard-only pass\n- [x] NVDA/VoiceOver",
-        reviews: [],
-      },
-      {
-        label: "YAML + checkboxes in review body",
-        reviews: [
-          {
-            id: 2,
-            user: { login: "KyPython" },
-            state: "APPROVED",
-            commit_id: headSha,
-            body: "```yaml\na11y_approved: true\n```\n- [x] All §7 checks passed",
-          },
-        ],
-      },
-      {
-        label: "JSON record without SSHSIG armor",
-        reviews: [
-          {
-            id: 3,
-            user: { login: "KyPython" },
-            state: "APPROVED",
-            commit_id: headSha,
-            body: `\`\`\`json\n${JSON.stringify(unsignedRecord, null, 2)}\n\`\`\``,
-          },
-        ],
-      },
-      {
-        label: "plain non-SSHSIG fenced snippet in review comment",
-        reviews: [
-          {
-            id: 4,
-            user: { login: "KyPython" },
-            state: "APPROVED",
-            commit_id: headSha,
-            body: "```json\n{not valid json}\n```\nLooks good",
-          },
-        ],
-      },
+      [{ ...good, purpose: "other" }, /wrong purpose/],
+      [{ ...good, repository: "x/y" }, /repository mismatch/],
+      [{ ...good, pr: 8 }, /pr mismatch/],
+      [{ ...good, head_sha: "b".repeat(40) }, /head_sha mismatch/],
+      [{ ...good, decision: "reject" }, /not approve/],
+      [{ ...good, expires_at: good.issued_at }, /not after/],
+      [{ ...good, expires_at: new Date(NOW + 8 * 86400_000).toISOString() }, /exceeds 7 days/],
+      [{ ...good, expires_at: new Date(NOW - 1000).toISOString() }, /expired/],
+      [{ ...good, nonce: "short" }, /nonce/],
+      [{ ...good, checks: "x" }, /checks/],
     ];
-
-    for (const c of cases) {
-      const res = evaluateManualCheck({
-        mode: "ui:true",
-        uiChanged: true,
-        gateDir: gate.gateDir,
-        repository: "KyPython/visit-taniti",
-        pr: 92,
-        headSha,
-        now: "2026-12-15T11:00:00Z",
-        prBody: c.prBody,
-        reviews: c.reviews,
-      });
-      assert.equal(res.ok, false, `${c.label} must fail closed`);
-      assert.equal(res.code, "OWNER_SIGNATURE_MISSING", `${c.label} must report OWNER_SIGNATURE_MISSING`);
-      assert.notEqual(res.conclusion, "success");
+    for (const [rec, re] of cases) {
+      const res = validateRecord(rec, ctx);
+      assert.equal(res.ok, false, JSON.stringify(rec));
+      assert.match(res.reason, re);
     }
-  } finally {
-    fs.rmSync(gate.gateDir, { recursive: true, force: true });
-  }
+  });
 });
 
-test("A11Y-7.2 / A11Y-7.3: tampered payload, wrong subject, wrong namespace, rogue key, PR-branch key swap, and missing ssh-keygen fail closed", () => {
-  const { rootDir, repoDir, headSha } = createTempGitRepo({
-    baseFiles: { ".a11y.yml": VALID_UI_TRUE_YAML },
+describe("Task 33: manual-check evidence evaluation", { skip: !HAVE_TOOLS && "requires git + ssh-keygen" }, () => {
+  it("(1) blocking transitions to success on current KyPython approval with test-key signature", (t) => {
+    const dir = tempDir(t);
+    const keysDir = tempDir(t);
+    const { privatePath, publicOpenSsh } = makeThrowawayKey(keysDir, "t1");
+    const { headSha } = makeEvidenceRepo(dir, {
+      baseA11y: A11Y_UI_TRUE,
+      headFiles: { "site/index.html": "<html></html>\n" },
+      baseFiles: signerBaseFiles(publicOpenSsh),
+    });
+    const ctx = { ...CTX, headSha, nowMs: NOW };
+    const before = evaluate(evalArgs(dir, headSha), NOW);
+    assert.equal(before.ok, false);
+    assert.equal(before.reason, "OWNER_APPROVAL_ABSENT");
+
+    const record = makeRecord(ctx);
+    const { armor } = signRecord(keysDir, privatePath, record);
+    const reviews = [approvalReview(headSha, reviewBodyWithProof(record, armor))];
+    const after = evaluate(evalArgs(dir, headSha, { reviews }), NOW);
+    assert.equal(after.ok, true);
+    assert.equal(after.conclusion, "success");
   });
-  const gate = createThrowawayGateSetup({ principal: "ky-owner" });
-  const rogueGate = createThrowawayGateSetup({ principal: "ky-owner" });
 
-  try {
-    const baseRec = buildSampleDecisionRecord({
-      repository: "KyPython/visit-taniti",
-      pr: 93,
-      head_sha: headSha,
+  it("(2) success reverts on dismissal, expiry, revocation, or replay", (t) => {
+    const dir = tempDir(t);
+    const keysDir = tempDir(t);
+    const { privatePath, publicOpenSsh } = makeThrowawayKey(keysDir, "t2");
+    const { headSha } = makeEvidenceRepo(dir, {
+      baseA11y: A11Y_UI_TRUE,
+      headFiles: { "site/app.js": "ui();\n" },
+      baseFiles: signerBaseFiles(publicOpenSsh),
     });
-    const { signature: validSig } = signCanonicalRecord(gate.keyPath, baseRec);
+    const ctx = { ...CTX, headSha, nowMs: NOW };
+    const record = makeRecord(ctx);
+    const { armor } = signRecord(keysDir, privatePath, record);
+    const good = [approvalReview(headSha, reviewBodyWithProof(record, armor))];
+    assert.equal(evaluate(evalArgs(dir, headSha, { reviews: good }), NOW).ok, true);
 
-    const runWithBody = (body, extraOpts = {}) =>
-      evaluateManualCheck({
-        repoDir,
-        baseRef: "main",
-        headRef: "HEAD",
-        uiChanged: true,
-        gateDir: gate.gateDir,
-        repository: "KyPython/visit-taniti",
-        pr: 93,
-        headSha,
-        now: "2026-12-15T11:00:00Z",
-        reviews: [{ id: 1, user: { login: "KyPython" }, state: "APPROVED", commit_id: headSha, body }],
-        ...extraOpts,
-      });
+    const dismissed = [{ ...good[0], state: "DISMISSED" }];
+    assert.equal(evaluate(evalArgs(dir, headSha, { reviews: dismissed }), NOW).reason, "OWNER_APPROVAL_ABSENT");
 
-    // 1. Mutated head_sha after signing -> invalid signature
-    const mutatedRec = { ...baseRec, head_sha: "b".repeat(40) };
-    assert.equal(runWithBody(formatSignedReviewBody(mutatedRec, validSig)).code, "OWNER_SIGNATURE_INVALID");
-
-    // 2. Signed with wrong head_sha -> wrong subject
-    const wrongShaRec = { ...baseRec, head_sha: "b".repeat(40) };
-    const { signature: wrongShaSig } = signCanonicalRecord(gate.keyPath, wrongShaRec);
-    assert.equal(runWithBody(formatSignedReviewBody(wrongShaRec, wrongShaSig)).code, "OWNER_SIGNATURE_WRONG_SUBJECT");
-
-    // 3. Wrong PR number -> wrong subject
-    const wrongPrRec = { ...baseRec, pr: 999 };
-    const { signature: wrongPrSig } = signCanonicalRecord(gate.keyPath, wrongPrRec);
-    assert.equal(runWithBody(formatSignedReviewBody(wrongPrRec, wrongPrSig)).code, "OWNER_SIGNATURE_WRONG_SUBJECT");
-
-    // 4. Wrong repository -> wrong subject
-    const wrongRepoRec = { ...baseRec, repository: "KyPython/other-repo" };
-    const { signature: wrongRepoSig } = signCanonicalRecord(gate.keyPath, wrongRepoRec);
-    assert.equal(runWithBody(formatSignedReviewBody(wrongRepoRec, wrongRepoSig)).code, "OWNER_SIGNATURE_WRONG_SUBJECT");
-
-    // 5. Wrong purpose -> invalid record
-    const wrongPurposeRec = { ...baseRec, purpose: "stage-approval" };
-    const { signature: wrongPurposeSig } = signCanonicalRecord(gate.keyPath, wrongPurposeRec);
-    assert.equal(runWithBody(formatSignedReviewBody(wrongPurposeRec, wrongPurposeSig)).code, "OWNER_SIGNATURE_INVALID");
-
-    // 6. Wrong SSHSIG namespace -> invalid signature
-    const { signature: wrongNsSig } = signCanonicalRecord(gate.keyPath, baseRec, "ai-governance-stage-approval@v1");
-    assert.equal(runWithBody(formatSignedReviewBody(baseRec, wrongNsSig)).code, "OWNER_SIGNATURE_INVALID");
-
-    // 7. Signed by rogue key NOT in pinned allowed_signers (even if PR branch adds rogue key inside repoDir)
-    const prAllowedSigners = path.join(repoDir, ".a11y", "allowed_signers");
-    fs.mkdirSync(path.dirname(prAllowedSigners), { recursive: true });
-    fs.copyFileSync(rogueGate.allowedSignersPath, prAllowedSigners);
-    const { signature: rogueSig } = signCanonicalRecord(rogueGate.keyPath, baseRec);
-
-    const rogueWithPinnedRes = runWithBody(formatSignedReviewBody(baseRec, rogueSig));
-    assert.equal(rogueWithPinnedRes.ok, false);
-    assert.equal(rogueWithPinnedRes.code, "OWNER_SIGNATURE_INVALID");
-
-    const rogueUsingPrBranchRes = runWithBody(formatSignedReviewBody(baseRec, rogueSig), {
-      gateDir: undefined,
-      allowedSignersPath: prAllowedSigners,
+    const expiredRecord = makeRecord(ctx, {
+      nonce: "test-nonce-002",
+      issued_at: new Date(NOW - 7200_000).toISOString(),
+      expires_at: new Date(NOW - 3600_000).toISOString(),
     });
-    assert.equal(rogueUsingPrBranchRes.ok, false);
-    assert.equal(rogueUsingPrBranchRes.code, "UNVERIFIABLE_APPROVER");
+    const expiredArmor = signRecord(keysDir, privatePath, expiredRecord).armor;
+    const expired = [approvalReview(headSha, reviewBodyWithProof(expiredRecord, expiredArmor))];
+    assert.match(evaluate(evalArgs(dir, headSha, { reviews: expired }), NOW).reason, /expired/);
 
-    // 8. Missing ssh-keygen binary -> HOLD / VERIFIER_UNAVAILABLE
-    const outageRes = runWithBody(formatSignedReviewBody(baseRec, validSig), {
-      sshKeygenPath: "/nonexistent/ssh-keygen-unavailable",
-    });
-    assert.equal(outageRes.ok, false);
-    assert.equal(outageRes.status, "HOLD");
-    assert.equal(outageRes.code, "VERIFIER_UNAVAILABLE");
-  } finally {
-    fs.rmSync(rootDir, { recursive: true, force: true });
-    fs.rmSync(gate.gateDir, { recursive: true, force: true });
-    fs.rmSync(rogueGate.gateDir, { recursive: true, force: true });
-  }
-});
-
-test("A11Y-7.2 / A11Y-7.3 / A11Y-4.1: expiry, 24h TTL, nonce/replay, key revocation, checks/skills, and waiver/downgrade acks", () => {
-  const { rootDir, repoDir, headSha } = createTempGitRepo({
-    baseFiles: {
-      ".a11y.yml": VALID_UI_TRUE_YAML,
-      ".a11y-exempt.yml": "exemptions: []\n",
-    },
-    headFiles: {
-      ".a11y.yml": VALID_UI_FALSE_YAML,
-      ".a11y-exempt.yml": "# modified\nexemptions: []\n",
-    },
+    const replayedRecord = makeRecord(ctx, { nonce: "test-nonce-003", head_sha: "c".repeat(40) });
+    const replayedArmor = signRecord(keysDir, privatePath, replayedRecord).armor;
+    const replayed = [approvalReview(headSha, reviewBodyWithProof(replayedRecord, replayedArmor))];
+    assert.match(evaluate(evalArgs(dir, headSha, { reviews: replayed }), NOW).reason, /head_sha mismatch/);
   });
-  const gate = createThrowawayGateSetup({ principal: "ky-owner" });
 
-  try {
-    const signAndEval = (recOverrides, evalOverrides = {}) => {
-      const rec = buildSampleDecisionRecord({
-        repository: "KyPython/visit-taniti",
-        pr: 94,
-        head_sha: headSha,
-        ...recOverrides,
-      });
-      const { signature } = signCanonicalRecord(gate.keyPath, rec);
-      return evaluateManualCheck({
-        mode: "ui:true",
-        uiChanged: true,
-        gateDir: gate.gateDir,
-        repository: "KyPython/visit-taniti",
-        pr: 94,
-        headSha,
-        now: "2026-12-15T12:00:00Z",
-        reviews: [
-          {
-            id: 1,
-            user: { login: "KyPython" },
-            state: "APPROVED",
-            commit_id: headSha,
-            body: formatSignedReviewBody(rec, signature),
-          },
-        ],
-        ...evalOverrides,
-      });
-    };
-
-    // 1. Expired timestamp
-    assert.equal(
-      signAndEval({ issued_at: "2026-12-15T10:00:00Z", expires_at: "2026-12-15T12:00:00Z" }).code,
-      "OWNER_SIGNATURE_EXPIRED",
-    );
-    // 2. Future issued_at
-    assert.equal(
-      signAndEval({ issued_at: "2026-12-15T13:00:00Z", expires_at: "2026-12-15T14:00:00Z" }).code,
-      "OWNER_SIGNATURE_EXPIRED",
-    );
-    // 3. Exact 24h MAX_REVIEW_TTL_MS passes; exceeding MAX_REVIEW_TTL_MS by 1s fails closed
-    const issuedMs = Date.parse("2026-12-15T10:00:00Z");
-    const exactTtlIso = new Date(issuedMs + MAX_REVIEW_TTL_MS).toISOString();
-    const overTtlIso = new Date(issuedMs + MAX_REVIEW_TTL_MS + 1000).toISOString();
-    assert.equal(
-      signAndEval({ issued_at: "2026-12-15T10:00:00Z", expires_at: exactTtlIso }).ok,
-      true,
-    );
-    assert.equal(
-      signAndEval({ issued_at: "2026-12-15T10:00:00Z", expires_at: overTtlIso }).code,
-      "OWNER_SIGNATURE_EXPIRED",
-    );
-    // 4. Empty or missing nonce
-    assert.equal(signAndEval({ nonce: "   " }).code, "OWNER_SIGNATURE_INVALID");
-    const noNonceRec = buildSampleDecisionRecord({ repository: "KyPython/visit-taniti", pr: 94, head_sha: headSha });
-    delete noNonceRec.nonce;
-    const { signature: noNonceSig } = signCanonicalRecord(gate.keyPath, noNonceRec);
-    const noNonceRes = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 94,
-      headSha,
-      now: "2026-12-15T12:00:00Z",
-      reviews: [
-        { id: 1, user: { login: "KyPython" }, state: "APPROVED", commit_id: headSha, body: formatSignedReviewBody(noNonceRec, noNonceSig) },
-      ],
+  it("(2c) expiry-triggered reevaluation: success reverts past expires_at with no new commit; non-expired approvals are unaffected", (t) => {
+    const dir = tempDir(t);
+    const keysDir = tempDir(t);
+    const { privatePath, publicOpenSsh } = makeThrowawayKey(keysDir, "t2c");
+    const { headSha } = makeEvidenceRepo(dir, {
+      baseA11y: A11Y_UI_TRUE,
+      headFiles: { "site/app.js": "ui();\n" },
+      baseFiles: signerBaseFiles(publicOpenSsh),
     });
-    assert.equal(noNonceRes.code, "OWNER_SIGNATURE_INVALID");
+    const ctx = { ...CTX, headSha, nowMs: NOW };
+    const record = makeRecord(ctx, { nonce: "test-nonce-2c01" });
+    const { armor } = signRecord(keysDir, privatePath, record);
+    const reviews = [approvalReview(headSha, reviewBodyWithProof(record, armor))];
+    const args = evalArgs(dir, headSha, { reviews });
+    const fresh = evaluate(args, NOW);
+    assert.equal(fresh.ok, true);
+    assert.equal(fresh.conclusion, "success");
 
-    // 5. Replayed nonce
-    assert.equal(
-      signAndEval({ nonce: "consumed-nonce-1" }, { usedNonces: ["consumed-nonce-1"] }).code,
-      "OWNER_SIGNATURE_REPLAYED",
-    );
+    // Issue #382: the same head SHA and reviews, re-evaluated after expires_at
+    // with no new commit, must revert to blocking.
+    const pastExpiry = evaluate(args, NOW + 3_600_000 + 60_000);
+    assert.equal(pastExpiry.ok, false);
+    assert.match(pastExpiry.reason, /expired/);
+    assert.equal(pastExpiry.conclusion, "action_required");
 
-    // 6. Revoked nonce
-    assert.equal(
-      signAndEval({ nonce: "revoked-nonce-1" }, { revokedNonces: ["revoked-nonce-1"] }).code,
-      "OWNER_SIGNATURE_REVOKED",
-    );
+    // Before expiry the same approval still verifies (no false revert).
+    const beforeExpiry = evaluate(args, NOW + 1_800_000);
+    assert.equal(beforeExpiry.ok, true);
+    assert.equal(beforeExpiry.conclusion, "success");
+  });
 
-    // 7. Missing required §7 check
-    assert.equal(
-      signAndEval({
-        checks: {
-          "keyboard-only-pass": { status: "pass", steps: "1-9" },
-          "nvda-voiceover-spot-check": { status: "pass", steps: "1-8" },
-        },
-      }).code,
-      "OWNER_SIGNATURE_WRONG_SUBJECT",
-    );
+  it("(2b) revoked keys cannot verify even with a valid signature", (t) => {
+    const dir = tempDir(t);
+    const keysDir = tempDir(t);
+    const { privatePath, publicOpenSsh } = makeThrowawayKey(keysDir, "t2b");
+    const revokedB64 = publicOpenSsh.split(/\s+/)[1];
+    const { headSha } = makeEvidenceRepo(dir, {
+      baseA11y: A11Y_UI_TRUE,
+      headFiles: { "site/app.js": "ui();\n" },
+      baseFiles: signerBaseFiles(publicOpenSsh, `${revokedB64}\n`),
+    });
+    const ctx = { ...CTX, headSha, nowMs: NOW };
+    const record = makeRecord(ctx);
+    const { armor } = signRecord(keysDir, privatePath, record);
+    const res = evaluate(evalArgs(dir, headSha, { reviews: [approvalReview(headSha, reviewBodyWithProof(record, armor))] }), NOW);
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "OWNER_SIGNATURE_INVALID");
+  });
 
-    // 8. Partial steps, empty/missing steps, bad step-map values, unjustified N/A, or failed check
-    assert.equal(
-      signAndEval({
-        checks: {
-          "keyboard-only-pass": { status: "pass", steps: "1-5" },
-          "nvda-voiceover-spot-check": { status: "pass", steps: "1-8" },
-          "visual-media-timing-cognitive-spot-check": { status: "pass", steps: "1-19" },
-          protected_skills: [...REQUIRED_PROTECTED_SKILL_IDS],
-        },
-      }).code,
-      "OWNER_CHECK_FAILED",
-    );
-    assert.equal(
-      signAndEval({
-        checks: {
-          "keyboard-only-pass": { status: "pass" },
-          "nvda-voiceover-spot-check": { status: "pass", steps: "1-8" },
-          "visual-media-timing-cognitive-spot-check": { status: "pass", steps: "1-19" },
-          protected_skills: [...REQUIRED_PROTECTED_SKILL_IDS],
-        },
-      }).code,
-      "OWNER_CHECK_FAILED",
-    );
-    assert.equal(
-      signAndEval({
-        checks: {
-          "keyboard-only-pass": {
-            status: "pass",
-            steps: { 1: true, 2: false, 3: "fail", 4: "pass", 5: "pass", 6: "pass", 7: "pass", 8: "pass", 9: "pass" },
-          },
-          "nvda-voiceover-spot-check": { status: "pass", steps: "1-8" },
-          "visual-media-timing-cognitive-spot-check": { status: "pass", steps: "1-19" },
-          protected_skills: [...REQUIRED_PROTECTED_SKILL_IDS],
-        },
-      }).code,
-      "OWNER_CHECK_FAILED",
-    );
-    assert.equal(
-      signAndEval({
-        checks: {
-          "keyboard-only-pass": {
-            status: "pass",
-            steps: { 1: "pass", 2: "na", 3: "pass", 4: "pass", 5: "pass", 6: "pass", 7: "pass", 8: "pass", 9: "pass" },
-          },
-          "nvda-voiceover-spot-check": { status: "pass", steps: "1-8" },
-          "visual-media-timing-cognitive-spot-check": { status: "pass", steps: "1-19" },
-          protected_skills: [...REQUIRED_PROTECTED_SKILL_IDS],
-        },
-      }).code,
-      "OWNER_CHECK_FAILED",
-    );
-    assert.equal(
-      signAndEval({
-        checks: {
-          "keyboard-only-pass": { status: "na" },
-          "nvda-voiceover-spot-check": { status: "pass", steps: "1-8" },
-          "visual-media-timing-cognitive-spot-check": { status: "pass", steps: "1-19" },
-          protected_skills: [...REQUIRED_PROTECTED_SKILL_IDS],
-        },
-      }).code,
-      "OWNER_CHECK_FAILED",
-    );
-    assert.equal(
-      signAndEval({
-        checks: {
-          "keyboard-only-pass": { status: "fail", steps: "1-9" },
-          "nvda-voiceover-spot-check": { status: "pass", steps: "1-8" },
-          "visual-media-timing-cognitive-spot-check": { status: "pass", steps: "1-19" },
-          protected_skills: [...REQUIRED_PROTECTED_SKILL_IDS],
-        },
-      }).code,
-      "OWNER_CHECK_FAILED",
-    );
+  it("(3) success reverts on new commit; (4) stale reviews are absent", (t) => {
+    const dir = tempDir(t);
+    const keysDir = tempDir(t);
+    const { privatePath, publicOpenSsh } = makeThrowawayKey(keysDir, "t3");
+    const built = makeEvidenceRepo(dir, {
+      baseA11y: A11Y_UI_TRUE,
+      headFiles: { "site/a.html": "a\n" },
+      baseFiles: signerBaseFiles(publicOpenSsh),
+    });
+    const ctx = { ...CTX, headSha: built.headSha, nowMs: NOW };
+    const record = makeRecord(ctx);
+    const { armor } = signRecord(keysDir, privatePath, record);
+    const reviews = [approvalReview(built.headSha, reviewBodyWithProof(record, armor))];
+    assert.equal(evaluate(evalArgs(dir, built.headSha, { reviews }), NOW).ok, true);
 
-    // Justified N/A, 1-8 active checks + justified step-map N/A pass cleanly
-    assert.equal(
-      signAndEval({
-        checks: {
-          "keyboard-only-pass": { status: "na", justification: "No interactive controls added" },
-          "nvda-voiceover-spot-check": { status: "pass", steps: "1-7" },
-          "visual-media-timing-cognitive-spot-check": {
-            status: "pass",
-            steps: {
-              ...Object.fromEntries(Array.from({ length: 18 }, (_, i) => [String(i + 1), "verified"])),
-              19: { status: "na", justification: "No form inputs added" },
-            },
-          },
-          protected_skills: [...REQUIRED_PROTECTED_SKILL_IDS],
-        },
-      }).ok,
-      true,
-    );
+    fs.writeFileSync(path.join(dir, "site", "b.html"), "b\n");
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "head2");
+    const head2 = sh(dir, "rev-parse", "HEAD");
+    sh(dir, "update-ref", "refs/remotes/pr/head", head2);
+    const stale = evaluate(evalArgs(dir, head2, { reviews }), NOW);
+    assert.equal(stale.ok, false);
+    assert.equal(stale.reason, "OWNER_APPROVAL_ABSENT");
+  });
 
-    // Protected skills required by default (requireProtectedSkills defaults to true);
-    // disabling via requireProtectedSkills: false allows omission while omitting skills claim in reason
-    const checksWithoutSkills = {
-      "keyboard-only-pass": { status: "pass", steps: "1-9" },
-      "nvda-voiceover-spot-check": { status: "pass", steps: "1-8" },
-      "visual-media-timing-cognitive-spot-check": { status: "pass", steps: "1-19" },
-    };
-    assert.equal(signAndEval({ checks: checksWithoutSkills }).code, "OWNER_CHECK_FAILED");
-    const optOutSkillsRes = signAndEval(
-      { checks: checksWithoutSkills },
-      { requireProtectedSkills: false },
-    );
-    assert.equal(optOutSkillsRes.ok, true);
-    assert.doesNotMatch(optOutSkillsRes.reason, /protected skills:/i);
+  it("(5) rejects PR-body YAML, checkboxes, and ambiguous blocks", (t) => {
+    const dir = tempDir(t);
+    const keysDir = tempDir(t);
+    const { publicOpenSsh } = makeThrowawayKey(keysDir, "t5");
+    const { headSha } = makeEvidenceRepo(dir, {
+      baseA11y: A11Y_UI_TRUE,
+      headFiles: { "site/a.html": "a\n" },
+      baseFiles: signerBaseFiles(publicOpenSsh),
+    });
+    const yamlBody = ["```yaml", "decision: approve", "```", "", "- [x] owner approves"].join("\n");
+    const res = evaluate(evalArgs(dir, headSha, { reviews: [approvalReview(headSha, yamlBody)] }), NOW);
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "OWNER_APPROVAL_ABSENT");
+  });
 
-    // 9. Waiver + UI downgrade repo requires waiver-approval & ui-downgrade-approval
-    const govMissingAck = signAndEval(
-      {},
-      { repoDir, baseRef: "main", headRef: "HEAD", uiChanged: false },
-    );
-    assert.equal(govMissingAck.ok, false);
-    assert.equal(govMissingAck.code, "OWNER_SIGNATURE_WRONG_SUBJECT");
+  it("(6) UNVERIFIABLE_APPROVER without pinned keys; username-only approval rejected", (t) => {
+    const dir = tempDir(t);
+    const keysDir = tempDir(t);
+    const { privatePath } = makeThrowawayKey(keysDir, "t6");
+    const { headSha } = makeEvidenceRepo(dir, {
+      baseA11y: A11Y_UI_TRUE,
+      headFiles: { "site/a.html": "a\n" },
+    });
+    const ctx = { ...CTX, headSha, nowMs: NOW };
+    const record = makeRecord(ctx);
+    const { armor } = signRecord(keysDir, privatePath, record);
+    const signed = [approvalReview(headSha, reviewBodyWithProof(record, armor))];
+    const unverifiable = evaluate(evalArgs(dir, headSha, { reviews: signed }), NOW);
+    assert.equal(unverifiable.ok, false);
+    assert.equal(unverifiable.reason, "UNVERIFIABLE_APPROVER");
 
-    const govValidAck = signAndEval(
-      {
-        checks: {
-          "waiver-approval": { status: "pass" },
-          "ui-downgrade-approval": { status: "pass" },
-          protected_skills: [...REQUIRED_PROTECTED_SKILL_IDS],
-        },
+    const impostor = [{ ...signed[0], user: { login: "someone-else" } }];
+    const rejected = evaluate(evalArgs(dir, headSha, { reviews: impostor }), NOW);
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.reason, "UNVERIFIABLE_APPROVER");
+  });
+
+  it("(7) N/A success for ui:false non-UI and undeclared docs-only diffs", (t) => {
+    const dir = tempDir(t);
+    makeEvidenceRepo(dir, {
+      baseA11y: A11Y_UI_FALSE,
+      headFiles: { "docs/notes.md": "notes\n" },
+    });
+    const headSha = sh(dir, "rev-parse", "refs/remotes/pr/head");
+    const na = evaluate(evalArgs(dir, headSha), NOW);
+    assert.equal(na.ok, true);
+    assert.match(na.checkRun.output.title, /N\/A/);
+
+    const dir2 = tempDir(t);
+    makeEvidenceRepo(dir2, {
+      baseA11y: "",
+      headFiles: { "scripts/check.sh": "true\n" },
+    });
+    const head2 = sh(dir2, "rev-parse", "refs/remotes/pr/head");
+    const na2 = evaluate(evalArgs(dir2, head2), NOW);
+    assert.equal(na2.ok, true);
+  });
+
+  it("(8) waiver changes and UI downgrades block without proof", (t) => {
+    const dir = tempDir(t);
+    const keysDir = tempDir(t);
+    const { publicOpenSsh } = makeThrowawayKey(keysDir, "t8");
+    const { headSha } = makeEvidenceRepo(dir, {
+      baseA11y: A11Y_UI_FALSE,
+      headFiles: { ".a11y-exempt.yml": "exemptions: []\n" },
+      baseFiles: signerBaseFiles(publicOpenSsh),
+    });
+    const waiver = evaluate(evalArgs(dir, headSha), NOW);
+    assert.equal(waiver.ok, false);
+    assert.equal(waiver.reason, "OWNER_APPROVAL_ABSENT");
+
+    const dir2 = tempDir(t);
+    makeEvidenceRepo(dir2, {
+      baseA11y: A11Y_UI_TRUE,
+      headA11y: A11Y_UI_FALSE,
+      headFiles: { "docs/notes.md": "notes\n" },
+      baseFiles: signerBaseFiles(publicOpenSsh),
+    });
+    const head2 = sh(dir2, "rev-parse", "refs/remotes/pr/head");
+    const downgrade = evaluate(evalArgs(dir2, head2), NOW);
+    assert.equal(downgrade.ok, false);
+    assert.equal(downgrade.reason, "OWNER_APPROVAL_ABSENT");
+  });
+
+  it("(10) form (b): base-branch proof artifact verifies; digest mismatch blocks", (t) => {
+    const dir = tempDir(t);
+    const keysDir = tempDir(t);
+    const { privatePath, publicOpenSsh } = makeThrowawayKey(keysDir, "t10");
+    // B1: code + pinned test key. H1 (PR head): UI file. B2 (new base tip,
+    // sibling of H1): proof bundle for H1. Diff B2..H1 carries the UI change.
+    sh(dir, "init", "-q");
+    fs.writeFileSync(path.join(dir, ".a11y.yml"), A11Y_UI_TRUE);
+    fs.writeFileSync(path.join(dir, ".a11y-allowed-signers"), `${signersLine(publicOpenSsh)}\n`);
+    fs.writeFileSync(path.join(dir, ".a11y-revocations"), "");
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "base-code");
+    const base1 = sh(dir, "rev-parse", "HEAD");
+    fs.mkdirSync(path.join(dir, "site"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "site", "a.html"), "a\n");
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "pr-head-with-ui");
+    const headSha = sh(dir, "rev-parse", "HEAD");
+    const ctx = { ...CTX, headSha, nowMs: NOW };
+    const evidence = "evidence-bytes-for-pr-7";
+    const evidenceDigest = crypto.createHash("sha256").update(evidence, "utf8").digest("hex");
+    const record = { ...makeRecord(ctx), evidence_digest: evidenceDigest };
+    const canonical = canonicalizeRecord(record);
+    const msgFile = path.join(keysDir, "form-b.json");
+    fs.writeFileSync(msgFile, canonical);
+    const armor = sshSign(privatePath, msgFile);
+    sh(dir, "checkout", "-q", base1);
+    const proofDir = path.join(dir, ".a11y-proof", String(CTX.pr), headSha);
+    fs.mkdirSync(proofDir, { recursive: true });
+    fs.writeFileSync(path.join(proofDir, "record.json"), canonical);
+    fs.writeFileSync(path.join(proofDir, "record.sig"), armor);
+    fs.writeFileSync(path.join(proofDir, "evidence.bin"), evidence);
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "proof-on-base");
+    const baseSha = sh(dir, "rev-parse", "HEAD");
+    sh(dir, "update-ref", "refs/remotes/origin/main", baseSha);
+    sh(dir, "update-ref", "refs/remotes/pr/head", headSha);
+    const res = evaluate(evalArgs(dir, headSha), NOW);
+    assert.equal(res.ok, true, res.reason);
+    assert.equal(res.conclusion, "success");
+
+    fs.writeFileSync(path.join(proofDir, "evidence.bin"), "tampered");
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "tamper-evidence");
+    const base2 = sh(dir, "rev-parse", "HEAD");
+    sh(dir, "update-ref", "refs/remotes/origin/main", base2);
+    const tampered = evaluate(evalArgs(dir, headSha), NOW);
+    assert.equal(tampered.ok, false);
+    assert.match(tampered.reason, /digest mismatch/);
+  });
+
+  it("(9) reevaluation is stateless: same inputs, same verdict", (t) => {
+    const dir = tempDir(t);
+    const { headSha } = makeEvidenceRepo(dir, {
+      baseA11y: A11Y_UI_FALSE,
+      headFiles: { "docs/notes.md": "notes\n" },
+    });
+    const first = evaluate(evalArgs(dir, headSha), NOW);
+    const second = evaluate(evalArgs(dir, headSha), NOW);
+    assert.deepEqual({ ...second, checkRun: undefined }, { ...first, checkRun: undefined });
+    assert.equal(second.ok, true);
+  });
+
+  it("(11) base-only UI landings never turn a docs-only PR UI-changing", (t) => {
+    const dir = tempDir(t);
+    sh(dir, "init", "-q");
+    fs.writeFileSync(path.join(dir, ".a11y.yml"), A11Y_UI_FALSE);
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "base-code");
+    const base1 = sh(dir, "rev-parse", "HEAD");
+    fs.mkdirSync(path.join(dir, "site"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "site", "other.js"), "other();\n");
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "base-lands-ui");
+    const base2 = sh(dir, "rev-parse", "HEAD");
+    sh(dir, "checkout", "-q", base1);
+    fs.mkdirSync(path.join(dir, "docs"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "docs", "notes.md"), "notes\n");
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "pr-docs-only");
+    const headSha = sh(dir, "rev-parse", "HEAD");
+    sh(dir, "update-ref", "refs/remotes/origin/main", base2);
+    sh(dir, "update-ref", "refs/remotes/pr/head", headSha);
+    const res = evaluate(evalArgs(dir, headSha), NOW);
+    assert.equal(res.ok, true, res.reason);
+    assert.match(res.checkRun.output.title, /N\/A/);
+  });
+
+  it("(12) revoked nonces and non-owner keys block even with valid signatures", (t) => {
+    const dir = tempDir(t);
+    const keysDir = tempDir(t);
+    const { privatePath, publicOpenSsh } = makeThrowawayKey(keysDir, "t12");
+    const { headSha } = makeEvidenceRepo(dir, {
+      baseA11y: A11Y_UI_TRUE,
+      headFiles: { "site/a.html": "a\n" },
+      baseFiles: signerBaseFiles(publicOpenSsh, "test-nonce-001\n"),
+    });
+    const ctx = { ...CTX, headSha, nowMs: NOW };
+    const record = makeRecord(ctx);
+    const { armor } = signRecord(keysDir, privatePath, record);
+    const reviews = [approvalReview(headSha, reviewBodyWithProof(record, armor))];
+    const nonceRevoked = evaluate(evalArgs(dir, headSha, { reviews }), NOW);
+    assert.equal(nonceRevoked.ok, false);
+    assert.equal(nonceRevoked.reason, "decision nonce revoked");
+
+    const dir2 = tempDir(t);
+    const { publicOpenSsh: pub2 } = makeThrowawayKey(keysDir, "t12b");
+    const [, b64] = pub2.split(/\s+/);
+    const { headSha: head2 } = makeEvidenceRepo(dir2, {
+      baseA11y: A11Y_UI_TRUE,
+      headFiles: { "site/a.html": "a\n" },
+      baseFiles: {
+        ".a11y-allowed-signers": `someone-else namespaces="${HUMAN_REVIEW_NAMESPACE}" ssh-ed25519 ${b64} other\n`,
+        ".a11y-revocations": "",
       },
-      { repoDir, baseRef: "main", headRef: "HEAD", uiChanged: false },
-    );
-    assert.equal(govValidAck.ok, true);
-    assert.equal(govValidAck.conclusion, "success");
-
-    // 10. Revoked key in pinned revoked_keys (-r) -> OWNER_SIGNATURE_REVOKED
-    fs.writeFileSync(gate.revokedKeysPath, `${gate.pubLine}\n`, "utf8");
-    const revokedKeyRes = signAndEval({});
-    assert.equal(revokedKeyRes.ok, false);
-    assert.equal(revokedKeyRes.code, "OWNER_SIGNATURE_REVOKED");
-  } finally {
-    fs.rmSync(rootDir, { recursive: true, force: true });
-    fs.rmSync(gate.gateDir, { recursive: true, force: true });
-  }
-});
-
-test("A11Y-7.2 / A11Y-7.5: pinned roles.yml, delegations.yml, and non_self_approval enforce approver authorization", () => {
-  const gate = createThrowawayGateSetup({ principal: "ky-owner" });
-  const coderGate = createThrowawayGateSetup({ principal: "antigravity" });
-  try {
-    const headSha = "5".repeat(40);
-    fs.writeFileSync(
-      path.join(gate.gateDir, "roles.yml"),
-      [
-        "version: 1",
-        "owner: KyPython",
-        "spec_paths:",
-        "  - specs/",
-        "roles:",
-        "  spec-author:",
-        "    identities:",
-        "      - kiro-agent[bot]",
-        "      - KyPython",
-        "  coder:",
-        "    identities:",
-        "      - antigravity",
-        "  approver:",
-        "    identities:",
-        "      - KyPython",
-      ].join("\n"),
-      "utf8",
-    );
-    fs.writeFileSync(
-      path.join(gate.gateDir, "delegations.yml"),
-      [
-        "version: 1",
-        "delegations:",
-        "  del-1:",
-        "    identity: antigravity",
-        "    repository: KyPython/visit-taniti",
-        "    issue: \"55\"",
-        "    spec_folders:",
-        "      - specs/accessibility-enforcement",
-        "    issued: \"2026-12-10T00:00:00Z\"",
-        "    expires: \"2026-12-20T00:00:00Z\"",
-        "    revoked: false",
-      ].join("\n"),
-      "utf8",
-    );
-
-    const record = buildSampleDecisionRecord({
-      repository: "KyPython/visit-taniti",
-      pr: 95,
-      head_sha: headSha,
     });
-    const { signature } = signCanonicalRecord(gate.keyPath, record);
-
-    // 1. Coder / spec-author login cannot submit Form (a) approval even with spec-author delegation
-    const nonApproverLogin = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 95,
-      headSha,
-      now: "2026-12-15T12:00:00Z",
-      reviews: [
-        {
-          id: 1,
-          user: { login: "antigravity" },
-          state: "APPROVED",
-          commit_id: headSha,
-          body: formatSignedReviewBody(record, signature),
-        },
-      ],
-    });
-    assert.equal(nonApproverLogin.ok, false);
-    assert.equal(nonApproverLogin.code, "OWNER_APPROVER_UNAUTHORIZED");
-
-    // 2. Coder principal enrolled in allowed_signers is rejected by roles.yml policy
-    const coderPubLine = fs.readFileSync(coderGate.allowedSignersPath, "utf8");
-    const combinedSigners = path.join(gate.gateDir, "combined_allowed_signers");
-    fs.writeFileSync(
-      combinedSigners,
-      `${fs.readFileSync(gate.allowedSignersPath, "utf8")}\n${coderPubLine}`,
-      "utf8",
-    );
-    const { signature: coderSig } = signCanonicalRecord(coderGate.keyPath, record);
-    const coderPrincipalRes = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      allowedSignersPath: combinedSigners,
-      repository: "KyPython/visit-taniti",
-      pr: 95,
-      headSha,
-      now: "2026-12-15T12:00:00Z",
-      reviews: [
-        {
-          id: 2,
-          user: { login: "KyPython" },
-          state: "APPROVED",
-          commit_id: headSha,
-          body: formatSignedReviewBody(record, coderSig),
-        },
-      ],
-    });
-    assert.equal(coderPrincipalRes.ok, false);
-    assert.equal(coderPrincipalRes.code, "OWNER_APPROVER_UNAUTHORIZED");
-
-    // 3. Self-approval fails closed when nonSelfApproval is enabled
-    const selfDisallowed = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 95,
-      headSha,
-      prAuthor: "KyPython",
-      nonSelfApproval: true,
-      now: "2026-12-15T12:00:00Z",
-      reviews: [
-        {
-          id: 3,
-          user: { login: "KyPython" },
-          state: "APPROVED",
-          commit_id: headSha,
-          body: formatSignedReviewBody(record, signature),
-        },
-      ],
-    });
-    assert.equal(selfDisallowed.ok, false);
-    assert.equal(selfDisallowed.code, "SELF_APPROVAL_DISALLOWED");
-
-    // 4. Valid @KyPython review when prAuthor is coder ("antigravity") passes with nonSelfApproval: true
-    const validNonSelf = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 95,
-      headSha,
-      prAuthor: "antigravity",
-      nonSelfApproval: true,
-      now: "2026-12-15T12:00:00Z",
-      reviews: [
-        {
-          id: 4,
-          user: { login: "KyPython" },
-          state: "APPROVED",
-          commit_id: headSha,
-          body: formatSignedReviewBody(record, signature),
-        },
-      ],
-    });
-    assert.equal(validNonSelf.ok, true);
-    assert.equal(validNonSelf.conclusion, "success");
-
-    // 5. Symlinked or in-repo roles.yml / delegations.yml fails closed as UNVERIFIABLE_APPROVER
-    const symlinkRoles = path.join(gate.gateDir, "symlink_roles.yml");
-    fs.symlinkSync(path.join(gate.gateDir, "roles.yml"), symlinkRoles);
-    const symlinkRolesRes = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      rolesPath: symlinkRoles,
-      repository: "KyPython/visit-taniti",
-      pr: 95,
-      headSha,
-    });
-    assert.equal(symlinkRolesRes.ok, false);
-    assert.equal(symlinkRolesRes.code, "UNVERIFIABLE_APPROVER");
-
-    // 6. Prototype pollution keys in signed JSON / artifact fail closed
-    const protoArtifact = '{"record":{"__proto__":{"polluted":true},"purpose":"a11y-human-review"},"signature":"-----BEGIN SSH SIGNATURE-----\\nAAAA\\n-----END SSH SIGNATURE-----"}';
-    const protoRes = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 95,
-      headSha,
-      artifact: protoArtifact,
-    });
-    assert.equal(protoRes.ok, false);
-    assert.equal(protoRes.code, "OWNER_SIGNATURE_INVALID");
-    assert.equal(Object.prototype.polluted, undefined);
-
-    // 7. Pinned roles.yml with non_self_approval: true disallows self-approval on Form (b) artifact too
-    const strictRolesPath = path.join(gate.gateDir, "strict_roles.yml");
-    fs.writeFileSync(
-      strictRolesPath,
-      [
-        "version: 1",
-        "owner: KyPython",
-        "non_self_approval: true",
-        "roles:",
-        "  approver:",
-        "    identities:",
-        "      - KyPython",
-      ].join("\n"),
-      "utf8",
-    );
-    const selfArtifactRes = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      rolesPath: strictRolesPath,
-      repository: "KyPython/visit-taniti",
-      pr: 95,
-      headSha,
-      prAuthor: "ky-owner",
-      now: "2026-12-15T12:00:00Z",
-      artifact: { record, signature },
-    });
-    assert.equal(selfArtifactRes.ok, false);
-    assert.equal(selfArtifactRes.code, "SELF_APPROVAL_DISALLOWED");
-
-    const ownerAliasSelfRes = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      rolesPath: strictRolesPath,
-      repository: "KyPython/visit-taniti",
-      pr: 95,
-      headSha,
-      prAuthor: "KyPython",
-      now: "2026-12-15T12:00:00Z",
-      artifact: { record, signature },
-    });
-    assert.equal(ownerAliasSelfRes.ok, false);
-    assert.equal(ownerAliasSelfRes.code, "SELF_APPROVAL_DISALLOWED");
-
-    // 8. Non-string declaredPrincipal (e.g. null-prototype object) returns clean OWNER_SIGNATURE_INVALID without throwing
-    const nonStringPrincipalRes = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      gateDir: gate.gateDir,
-      repository: "KyPython/visit-taniti",
-      pr: 95,
-      headSha,
-      now: "2026-12-15T12:00:00Z",
-      artifact: { record, signature, principal: Object.create(null) },
-    });
-    assert.equal(nonStringPrincipalRes.ok, false);
-    assert.equal(nonStringPrincipalRes.code, "OWNER_SIGNATURE_INVALID");
-
-    // 9. Unquoted namespaces= in allowed_signers restricted to another namespace fails closed as UNVERIFIABLE_APPROVER
-    const otherNsSigners = path.join(gate.gateDir, "other_ns_allowed_signers");
-    fs.writeFileSync(otherNsSigners, `ky-owner namespaces=ai-governance-stage-approval@v1 ${gate.pubLine}\n`, "utf8");
-    const otherNsRes = evaluateManualCheck({
-      mode: "ui:true",
-      uiChanged: true,
-      allowedSignersPath: otherNsSigners,
-      repository: "KyPython/visit-taniti",
-      pr: 95,
-      headSha,
-    });
-    assert.equal(otherNsRes.ok, false);
-    assert.equal(otherNsRes.code, "UNVERIFIABLE_APPROVER");
-  } finally {
-    fs.rmSync(gate.gateDir, { recursive: true, force: true });
-    fs.rmSync(coderGate.gateDir, { recursive: true, force: true });
-  }
-});
-
-// --- Slice 5: CLI Execution, Safe Multiline GITHUB_OUTPUT Heredoc, Step Summary & Symlink Refusal ---
-
-test("A11Y-1.10 / A11Y-7.4 / A11Y-7.5 / A11Y-7.2: CLI subprocess runs from external cwd, emits ordered summary and safe heredoc GITHUB_OUTPUT, and refuses symlinks", () => {
-  const { rootDir, repoDir, headSha } = createTempGitRepo({
-    baseFiles: { ".a11y.yml": VALID_UI_FALSE_YAML },
-    headFiles: { "docs/notes.md": "# Notes\n" },
+    const foreign = evaluate(evalArgs(dir2, head2), NOW);
+    assert.equal(foreign.ok, false);
+    assert.equal(foreign.reason, "UNVERIFIABLE_APPROVER");
   });
-  const gate = createThrowawayGateSetup({ principal: "ky-owner" });
-  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "a11y-cli-out-"));
-  const cliCwd = fs.mkdtempSync(path.join(os.tmpdir(), "a11y-cli-cwd-"));
 
-  const runCliSubprocess = (args) =>
-    spawnSync(process.execPath, [MANUAL_CHECK_CLI_PATH, ...args], {
-      cwd: cliCwd,
-      encoding: "utf8",
+  it("(13) form (b) verifies binary evidence by stored bytes", (t) => {
+    const dir = tempDir(t);
+    const keysDir = tempDir(t);
+    const { privatePath, publicOpenSsh } = makeThrowawayKey(keysDir, "t13");
+    sh(dir, "init", "-q");
+    fs.writeFileSync(path.join(dir, ".a11y.yml"), A11Y_UI_TRUE);
+    fs.writeFileSync(path.join(dir, ".a11y-allowed-signers"), `${signersLine(publicOpenSsh)}\n`);
+    fs.writeFileSync(path.join(dir, ".a11y-revocations"), "");
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "base-code");
+    const base1 = sh(dir, "rev-parse", "HEAD");
+    fs.mkdirSync(path.join(dir, "site"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "site", "a.html"), "a\n");
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "pr-head-with-ui");
+    const headSha = sh(dir, "rev-parse", "HEAD");
+    const ctx = { ...CTX, headSha, nowMs: NOW };
+    const evidence = Buffer.concat([Buffer.from("bin\0ary-", "utf8"), Buffer.from([0xff, 0xfe]), Buffer.from("-end", "utf8")]);
+    const evidenceDigest = crypto.createHash("sha256").update(evidence).digest("hex");
+    const record = { ...makeRecord(ctx, { nonce: "test-nonce-b13" }), evidence_digest: evidenceDigest };
+    const canonical = canonicalizeRecord(record);
+    const msgFile = path.join(keysDir, "form-b-bin.json");
+    fs.writeFileSync(msgFile, canonical);
+    const armor = sshSign(privatePath, msgFile);
+    sh(dir, "checkout", "-q", base1);
+    const proofDir = path.join(dir, ".a11y-proof", String(CTX.pr), headSha);
+    fs.mkdirSync(proofDir, { recursive: true });
+    fs.writeFileSync(path.join(proofDir, "record.json"), canonical);
+    fs.writeFileSync(path.join(proofDir, "record.sig"), armor);
+    fs.writeFileSync(path.join(proofDir, "evidence.bin"), evidence);
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-qm", "proof-on-base");
+    const baseSha = sh(dir, "rev-parse", "HEAD");
+    sh(dir, "update-ref", "refs/remotes/origin/main", baseSha);
+    sh(dir, "update-ref", "refs/remotes/pr/head", headSha);
+    const res = evaluate(evalArgs(dir, headSha), NOW);
+    assert.equal(res.ok, true, res.reason);
+  });
+
+  it("CLI writes outputs and exits 2 on unusable inputs", (t) => {
+    const dir = tempDir(t);
+    makeEvidenceRepo(dir, {
+      baseA11y: A11Y_UI_FALSE,
+      headFiles: { "docs/notes.md": "notes\n" },
     });
-
-  try {
-    // 1. NOT_APPLICABLE via CLI on ui:false git repo -> exit 0 + GITHUB_OUTPUT + ordered step summary
-    const naOutput = path.join(outDir, "na.output");
-    const naSummary = path.join(outDir, "na.summary.md");
-    const naProc = runCliSubprocess([
-      "--repo-dir",
-      repoDir,
-      "--base-ref",
-      "main",
-      "--head-ref",
-      "HEAD",
-      "--repository",
-      "KyPython/ai-governance",
-      "--pr",
-      "12",
-      "--head-sha",
-      headSha,
-      "--github-output",
-      naOutput,
-      "--step-summary",
-      naSummary,
-    ]);
-    assert.equal(naProc.status, 0, `CLI N/A stderr: ${naProc.stderr}`);
-    const naJson = JSON.parse(naProc.stdout);
-    assert.equal(naJson.status, "NOT_APPLICABLE");
-    assert.equal(naJson.conclusion, "success");
-
-    const naOutText = fs.readFileSync(naOutput, "utf8");
-    assert.match(naOutText, /^ok=true$/m);
-    assert.match(naOutText, /^code=NOT_APPLICABLE$/m);
-    assert.match(naOutText, /^conclusion=success$/m);
-    assert.match(naOutText, /summary_markdown<<ghadelimiter_[0-9a-f]{32}\n/);
-
-    const naSumText = fs.readFileSync(naSummary, "utf8");
-    const headings = [
-      "## 1. Verdict and completeness",
-      "## 2. Per-URL axe and Lighthouse results",
-      "## 3. Stage errors",
-      "## 4. Active exemptions",
-      "## 5. Artifact reference",
-    ];
-    let lastPos = -1;
-    for (const h of headings) {
-      const idx = naSumText.indexOf(h);
-      assert.ok(idx > lastPos, `Missing or out-of-order heading: ${h}`);
-      lastPos = idx;
-    }
-
-    // 2. UNVERIFIABLE_APPROVER when no gateDir/allowed_signers -> exit 1
-    const unvOutput = path.join(outDir, "unv.output");
-    const unvSummary = path.join(outDir, "unv.summary.md");
-    const unvProc = runCliSubprocess([
-      "--mode",
-      "ui:true",
-      "--ui-changed",
-      "true",
-      "--repository",
-      "KyPython/visit-taniti",
-      "--pr",
-      "13",
-      "--head-sha",
-      "a".repeat(40),
-      "--github-output",
-      unvOutput,
-      "--step-summary",
-      unvSummary,
-    ]);
-    assert.equal(unvProc.status, 1);
-    const unvJson = JSON.parse(unvProc.stdout);
-    assert.equal(unvJson.code, "UNVERIFIABLE_APPROVER");
-    assert.match(fs.readFileSync(unvOutput, "utf8"), /^code=UNVERIFIABLE_APPROVER$/m);
-    assert.match(fs.readFileSync(unvSummary, "utf8"), /UNVERIFIABLE_APPROVER/);
-
-    // 3. Valid signed Form (a) via --reviews-json & Form (b) via --artifact-path -> exit 0 + safe heredoc
-    const uiSha = "9".repeat(40);
-    const record = buildSampleDecisionRecord({
-      repository: "KyPython/visit-taniti",
-      pr: 14,
-      head_sha: uiSha,
-      nonce: "cli-nonce-1",
-    });
-    const { canonical, signature } = signCanonicalRecord(gate.keyPath, record);
-    const reviewsArg = JSON.stringify([
-      {
-        id: 707,
-        user: { login: "KyPython" },
-        state: "APPROVED",
-        commit_id: uiSha,
-        body: formatSignedReviewBody(record, signature),
-      },
-    ]);
-
-    const passOutput = path.join(outDir, "pass.output");
-    const passSummary = path.join(outDir, "pass.summary.md");
-    const passProc = runCliSubprocess([
-      "--mode",
-      "ui:true",
-      "--ui-changed",
-      "true",
-      "--changed-files-json",
-      JSON.stringify(["src/App.tsx"]),
-      "--gate-dir",
-      gate.gateDir,
-      "--repository",
-      "KyPython/visit-taniti",
-      "--pr",
-      "14",
-      "--head-sha",
-      uiSha,
-      "--pr-author",
-      "antigravity",
-      "--now",
-      "2026-12-15T12:00:00Z",
-      "--required-checks-json",
-      JSON.stringify(SECTION_7_PROCEDURES),
-      "--reviews-json",
-      reviewsArg,
-      "--github-output",
-      passOutput,
-      "--step-summary",
-      passSummary,
-    ]);
-    assert.equal(passProc.status, 0, `CLI pass stderr: ${passProc.stderr}`);
-    const passJson = JSON.parse(passProc.stdout);
-    assert.equal(passJson.ok, true);
-    assert.equal(passJson.status, "VERIFIED");
-    assert.equal(passJson.conclusion, "success");
-    assert.equal(passJson.signerPrincipal, "ky-owner");
-
-    const passOutText = fs.readFileSync(passOutput, "utf8");
-    assert.match(passOutText, /^ok=true$/m);
-    assert.match(passOutText, /^status=VERIFIED$/m);
-    assert.match(passOutText, /^signer_principal=ky-owner$/m);
-    assert.match(passOutText, /summary_markdown<<ghadelimiter_[0-9a-f]{32}\n/);
-
-    // Form (b) --artifact-path (fails closed if explicit --revoked-keys does not exist; passes once present)
-    const artifactPath = path.join(outDir, "signed-artifact.json");
-    const digest = `sha256:${crypto.createHash("sha256").update(canonical, "utf8").digest("hex")}`;
-    fs.writeFileSync(artifactPath, JSON.stringify({ record, signature, evidence_digest: digest }), "utf8");
-    const missingRevProc = runCliSubprocess([
-      "--mode",
-      "ui:true",
-      "--ui-changed",
-      "true",
-      "--allowed-signers",
-      gate.allowedSignersPath,
-      "--revoked-keys",
-      gate.revokedKeysPath,
-      "--repository",
-      "KyPython/visit-taniti",
-      "--pr",
-      "14",
-      "--head-sha",
-      uiSha,
-      "--now",
-      "2026-12-15T12:00:00Z",
-      "--artifact-path",
-      artifactPath,
-    ]);
-    assert.equal(missingRevProc.status, 1);
-    assert.equal(JSON.parse(missingRevProc.stdout).code, "UNVERIFIABLE_APPROVER");
-
-    fs.writeFileSync(gate.revokedKeysPath, "# Empty revocation list\n", "utf8");
-    const artProc = runCliSubprocess([
-      "--mode",
-      "ui:true",
-      "--ui-changed",
-      "true",
-      "--allowed-signers",
-      gate.allowedSignersPath,
-      "--revoked-keys",
-      gate.revokedKeysPath,
-      "--repository",
-      "KyPython/visit-taniti",
-      "--pr",
-      "14",
-      "--head-sha",
-      uiSha,
-      "--now",
-      "2026-12-15T12:00:00Z",
-      "--artifact-path",
-      artifactPath,
-    ]);
-    assert.equal(artProc.status, 0, `CLI artifact stderr: ${artProc.stderr}`);
-    assert.equal(JSON.parse(artProc.stdout).evidenceForm, "signed-artifact");
-
-    // 4. Refuse symlinked --github-output and --step-summary without modifying targets
-    const realTarget = path.join(outDir, "victim.txt");
-    fs.writeFileSync(realTarget, "DO_NOT_TOUCH\n", "utf8");
-    const symOut = path.join(outDir, "sym.output");
-    fs.symlinkSync(realTarget, symOut);
-    const symOutProc = runCliSubprocess([
-      "--mode",
-      "ui:false",
-      "--ui-changed",
-      "false",
-      "--github-output",
-      symOut,
-    ]);
-    assert.equal(symOutProc.status, 1);
-    assert.equal(fs.readFileSync(realTarget, "utf8"), "DO_NOT_TOUCH\n");
-
-    const symSum = path.join(outDir, "sym.summary");
-    fs.symlinkSync(realTarget, symSum);
-    const symSumProc = runCliSubprocess([
-      "--mode",
-      "ui:false",
-      "--ui-changed",
-      "false",
-      "--step-summary",
-      symSum,
-    ]);
-    assert.equal(symSumProc.status, 1);
-    assert.equal(fs.readFileSync(realTarget, "utf8"), "DO_NOT_TOUCH\n");
-
-    // 5. Reject unknown CLI option and invalid --ui-changed, while --help returns 0
-    const badOptProc = runCliSubprocess(["--unknown-flag"]);
-    assert.equal(badOptProc.status, 1);
-    const badBoolProc = runCliSubprocess(["--mode", "ui:true", "--ui-changed", "maybe"]);
-    assert.equal(badBoolProc.status, 1);
-    const helpProc = runCliSubprocess(["--help"]);
-    assert.equal(helpProc.status, 0);
-    assert.match(helpProc.stdout, /Usage: manual-check\.js/);
-  } finally {
-    fs.rmSync(rootDir, { recursive: true, force: true });
-    fs.rmSync(gate.gateDir, { recursive: true, force: true });
-    fs.rmSync(outDir, { recursive: true, force: true });
-    fs.rmSync(cliCwd, { recursive: true, force: true });
-  }
+    const headSha = sh(dir, "rev-parse", "refs/remotes/pr/head");
+    const args = evalArgs(dir, headSha);
+    const argv = Object.entries(args).flatMap(([k, v]) => [`--${k}`, String(v)]);
+    assert.equal(runCli(argv, NOW), 0);
+    const out = fs.readFileSync(path.join(dir, "github-output.txt"), "utf8");
+    assert.match(out, /ok=true\nconclusion=success\n/);
+    assert.equal(runCli(["--repo-dir", dir], NOW), 2);
+  });
 });

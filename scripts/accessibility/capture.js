@@ -3,7 +3,7 @@
  * binary SHA-256 verification, readiness redirect-boundary polling, and
  * multi-URL `@axe-core/cli` + `@lhci/cli` deterministic capture.
  *
- * Pure ESM, zero external dependencies (Node 22 built-ins only).
+ * The host orchestrator uses Node 22 built-ins. Only scanner children load pinned packages.
  * Implements A11Y-1.5, A11Y-1.7, A11Y-1.8, A11Y-2.2, A11Y-2.4, A11Y-10.1, A11Y-10.2, A11Y-10.4.
  */
 
@@ -11,6 +11,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -149,7 +150,7 @@ function resolveRealishPath(targetPath) {
     try {
       const stat = fs.lstatSync(cursor);
       if (tail.length === 0 && stat.isSymbolicLink()) {
-        throw new CaptureError(`Refusing symlink path '${targetPath}'`, "ERR_SYMLINK_MOUNT");
+        throw new CaptureError(`Refusing symlink mount path '${targetPath}'`, "ERR_SYMLINK_MOUNT");
       }
       const realBase = fs.realpathSync(cursor);
       return tail.length === 0 ? realBase : path.join(realBase, ...tail.reverse());
@@ -761,7 +762,6 @@ const REDIRECT_ABORT_CODES = new Set([
   "ERR_TOO_MANY_REDIRECTS",
 ]);
 
-const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_CONTAINER_IMAGE = "node:22.14.0-bookworm-slim";
 export const PINS_SCHEMA_VERSION = "a11y-pins/v1";
 export const DEFAULT_WCAG_TAGS = Object.freeze(["wcag2a", "wcag21a", "wcag22a"]);
@@ -2253,7 +2253,7 @@ export function resolveEmulationSettings(viewport, override = null) {
  *   tags?: string[] | null,
  *   extraRules?: string[] | null
  * }} params
- * @returns {Array<{ label: string, args: string[], savePath: string }>}
+ * @returns {Array<{ label: string, args: object, savePath: string }>}
  */
 export function buildAxeInvocationPlans({
   url,
@@ -2282,24 +2282,17 @@ export function buildAxeInvocationPlans({
     resolvedExtraRules.push("label-content-name-mismatch");
   }
 
-  const commonTail = [];
-  if (chromedriverPath) {
-    commonTail.push("--chromedriver-path", chromedriverPath);
-  }
-  if (chromePath) {
-    commonTail.push("--chrome-path", chromePath);
-  }
+  const common = { url, chromePath, chromedriverPath, timeout: 90 };
   if (viewport && Number.isInteger(viewport.width) && Number.isInteger(viewport.height)) {
-    commonTail.push(`--chrome-options=window-size=${viewport.width},${viewport.height}`);
+    // The CLI's string parser splits on commas, including the comma inside window-size.
+    common.chromeOptions = [`window-size=${viewport.width},${viewport.height}`];
   }
-
-  const plans = [
-    {
-      label: "wcag22a",
-      savePath,
-      args: [url, "--tags", effectiveTags.join(","), "--save", savePath, ...commonTail],
-    },
-  ];
+  const plan = (label, file, filter) => ({
+    label,
+    savePath: file,
+    args: { ...common, ...filter, save: path.basename(file), dir: path.dirname(file) },
+  });
+  const plans = [plan("wcag22a", savePath, { tags: effectiveTags })];
 
   if (resolvedExtraRules.length > 0) {
     if (typeof extraSavePath !== "string" || extraSavePath.trim() === "") {
@@ -2308,18 +2301,14 @@ export function buildAxeInvocationPlans({
         "ERR_INVALID_PATH",
       );
     }
-    plans.push({
-      label: resolvedExtraRules.join(","),
-      savePath: extraSavePath,
-      args: [url, "--rules", resolvedExtraRules.join(","), "--save", extraSavePath, ...commonTail],
-    });
+    plans.push(plan(resolvedExtraRules.join(","), extraSavePath, { rules: resolvedExtraRules }));
   }
 
   return plans;
 }
 
 /**
- * Build discrete `@lhci/cli collect` arguments matching `viewport` and `emulation` (A11Y-2.4, A11Y-10.1).
+ * Build typed settings for a single @lhci/cli Node runner call (A11Y-2.4, A11Y-10.1).
  *
  * @param {{
  *   url: string,
@@ -2328,7 +2317,7 @@ export function buildAxeInvocationPlans({
  *   chromePath?: string | null,
  *   numberOfRuns?: number
  * }} params
- * @returns {string[]}
+ * @returns {{url: string, chromePath: string|null, numberOfRuns: number, settings: object}}
  */
 export function buildLhciCollectArgs({
   url,
@@ -2346,25 +2335,15 @@ export function buildLhciCollectArgs({
       "ERR_RETRY_FORBIDDEN",
     );
   }
-  const args = [
-    "collect",
-    `--url=${url}`,
-    "--numberOfRuns=1",
-    "--settings.onlyCategories=accessibility",
-    `--settings.formFactor=${emulation.formFactor}`,
-    `--settings.screenEmulation.mobile=${String(emulation.screenEmulation.mobile)}`,
-    `--settings.screenEmulation.width=${String(viewport.width)}`,
-    `--settings.screenEmulation.height=${String(viewport.height)}`,
-    `--settings.screenEmulation.deviceScaleFactor=${String(emulation.screenEmulation.deviceScaleFactor)}`,
-    `--settings.screenEmulation.disabled=${String(emulation.screenEmulation.disabled)}`,
-  ];
-  if (emulation.throttlingMethod) {
-    args.push(`--settings.throttlingMethod=${emulation.throttlingMethod}`);
-  }
-  if (chromePath) {
-    args.push(`--chromePath=${chromePath}`);
-  }
-  return args;
+  return {
+    url, chromePath, numberOfRuns,
+    settings: {
+      onlyCategories: ["accessibility"],
+      formFactor: emulation.formFactor,
+      screenEmulation: { ...emulation.screenEmulation, width: viewport.width, height: viewport.height },
+      throttlingMethod: emulation.throttlingMethod,
+    },
+  };
 }
 
 /**
@@ -2418,7 +2397,7 @@ export async function waitForReadiness({
   let lastActualUrl = null;
   let lastError = "Readiness probe timed out";
 
-  while (true) {
+  while (nowFn() < deadlineMs) {
     const containerState = await isContainerRunning();
     if (containerState && containerState.running === false) {
       return {
@@ -2433,15 +2412,18 @@ export async function waitForReadiness({
       };
     }
 
+    const remainingMs = deadlineMs - nowFn();
+    if (remainingMs <= 0) break;
     attempts += 1;
-    const remainingMs = Math.max(50, deadlineMs - nowFn());
     try {
       const probe = await probeLocalUrlRedirectBoundary(probeUrl, {
         expectedOrigin,
         expectedPort: hostPort,
         timeoutMs: Math.min(remainingMs, 5000),
+        nowFn,
         httpRequest,
       });
+      if (nowFn() >= deadlineMs) break;
       lastStatus = probe.status;
       lastActualUrl = probe.actualUrl;
       if (probe.status >= 200 && probe.status < 400) {
@@ -2469,19 +2451,17 @@ export async function waitForReadiness({
       lastError = err instanceof Error ? err.message : String(err);
     }
 
-    if (nowFn() >= deadlineMs) {
-      return {
-        ready: false,
-        status: lastStatus,
-        actualUrl: lastActualUrl,
-        pollOutcome: lastStatus !== null && lastStatus >= 400 ? "http-error" : "timeout",
-        error: lastError,
-        attempts,
-      };
-    }
-
-    await sleepFn(pollIntervalMs);
+    const sleepMs = Math.min(pollIntervalMs, deadlineMs - nowFn());
+    if (sleepMs > 0) await sleepFn(sleepMs);
   }
+  return {
+    ready: false,
+    status: lastStatus,
+    actualUrl: lastActualUrl,
+    pollOutcome: lastStatus !== null && lastStatus >= 400 ? "http-error" : "timeout",
+    error: lastError,
+    attempts,
+  };
 }
 
 /**
@@ -2536,25 +2516,65 @@ function createDefaultContainerRunner() {
 }
 
 /**
- * Default scanner runner invoking pinned local binaries via `spawnSync(..., { shell: false })`.
- *
- * @returns {{
- *   runAxe: (opts: { bin: string, args: string[], cwd: string, env: Record<string, string> }) => Promise<{ exitCode: number, stdout: string, stderr: string }>,
- *   runLighthouse: (opts: { bin: string, args: string[], cwd: string, env: Record<string, string> }) => Promise<{ exitCode: number, stdout: string, stderr: string }>
- * }}
+ * LHCI 0.18.0's collect command calls runUntilSuccess even for numberOfRuns=1.
+ * Use its single-attempt API so the first browser failure reaches the verdict.
+ */
+export async function runLighthouseOnce(runner, { url, settings, chromePath, numberOfRuns }) {
+  if (numberOfRuns !== 1) throw new CaptureError("Expected one Lighthouse run", "ERR_RETRY_FORBIDDEN");
+  return runner.run(url, { settings, chromePath });
+}
+
+/**
+ * Load only the gate's locked packages. Both CLI entry points otherwise lose
+ * information in their command-line parsers or retry a failed measurement.
+ */
+async function runScannerWorker(kind) {
+  const require = createRequire(import.meta.url);
+  const args = JSON.parse(fs.readFileSync(0, "utf8"));
+  const url = validateLocalUrl(args.url);
+  if (kind === "axe") {
+    const axe = require("./node_modules/@axe-core/cli/dist/src/bin/index.js").default;
+    const { tags, rules, chromeOptions, chromePath, chromedriverPath, save, dir, timeout } = args;
+    if (fs.realpathSync(dir) !== process.cwd() || !["axe-primary.json", "axe-extra.json"].includes(save)) {
+      throw new CaptureError("Invalid axe scratch destination", "ERR_INVALID_PATH");
+    }
+    await axe([url], {
+      tags, rules, chromeOptions, chromePath, chromedriverPath, save, dir, timeout,
+      axeSource: require.resolve("./node_modules/axe-core/axe.js"),
+      reporter: true,
+    });
+  } else if (kind === "lighthouse") {
+    const LighthouseRunner = require("./node_modules/@lhci/cli/src/collect/node-runner.js");
+    const lhr = await runLighthouseOnce(new LighthouseRunner(), { ...args, url });
+    fs.mkdirSync(".lighthouseci", { recursive: true });
+    fs.writeFileSync(".lighthouseci/lhr-1.json", lhr, { flag: "wx" });
+  } else {
+    throw new CaptureError("Unknown scanner", "ERR_INVALID_CONFIG");
+  }
+  return 0;
+}
+
+/**
+ * Keep scanner modules in a child with its own empty home and local scratch
+ * directory. Pass typed settings on stdin, never as executable input.
  */
 function createDefaultScannerRunner() {
-  const runProc = ({ bin, args, cwd, env, timeoutMs = null }) => {
+  const runProc = (kind, { args, cwd, timeoutMs = null }) => {
     const spawnOpts = {
       cwd,
-      env,
+      env: {
+        HOME: cwd,
+        TMPDIR: cwd,
+        PATH: [path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter),
+      },
+      input: JSON.stringify(args),
       encoding: "utf8",
       shell: false,
     };
     if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0) {
       spawnOpts.timeout = timeoutMs;
     }
-    const res = spawnSync(bin, args, spawnOpts);
+    const res = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--scanner-worker", kind], spawnOpts);
     if (res.error) {
       return {
         exitCode: typeof res.status === "number" && res.status !== 0 ? res.status : 1,
@@ -2570,12 +2590,22 @@ function createDefaultScannerRunner() {
   };
   return {
     async runAxe(opts) {
-      return runProc(opts);
+      return runProc("axe", opts);
     },
     async runLighthouse(opts) {
-      return runProc(opts);
+      return runProc("lighthouse", opts);
     },
   };
+}
+
+/**
+ * Compare the actual page the scanner saw with the URL approved by the redirect probe.
+ * Avoid echoing untrusted navigation targets (credentials, query strings) in diagnostics.
+ */
+function checkScannerUrl(reported, expected, label) {
+  if (typeof reported !== "string" || reported !== expected) {
+    throw new CaptureError(`${label} scanner URL is missing or differs from the approved page`, "ERR_SCANNER_URL");
+  }
 }
 
 /**
@@ -2584,9 +2614,10 @@ function createDefaultScannerRunner() {
  *
  * @param {string} primaryRaw
  * @param {string | null} [extraRaw]
+ * @param {string} expectedUrl
  * @returns {string}
  */
-function parseAndMergeAxeJson(primaryRaw, extraRaw = null) {
+function parseAndMergeAxeJson(primaryRaw, extraRaw, expectedUrl) {
   let primaryParsed;
   try {
     primaryParsed = JSON.parse(primaryRaw);
@@ -2599,6 +2630,7 @@ function parseAndMergeAxeJson(primaryRaw, extraRaw = null) {
     if (runs.length === 0 || runs.some((r) => !r || typeof r !== "object" || !Array.isArray(r.violations))) {
       throw new CaptureError(`Malformed ${label} report structure (missing violations array)`, "ERR_CORRUPT_AXE_REPORT");
     }
+    for (const run of runs) checkScannerUrl(run.url, expectedUrl, label);
     return runs;
   };
 
@@ -2764,8 +2796,6 @@ export async function runCapture(opts) {
   let axeCliVersion = tools?.axeCliVersion ?? null;
   let axeCoreVersion = tools?.axeCoreVersion ?? null;
   let lhciCliVersion = tools?.lhciCliVersion ?? null;
-  const axeBin = tools?.axeBin ?? path.join(MODULE_DIR, "node_modules", ".bin", "axe");
-  const lhciBin = tools?.lhciBin ?? path.join(MODULE_DIR, "node_modules", ".bin", "lhci");
 
   try {
     // 1. Validate ui:true config, target URLs, and committed deterministic pins (A11Y-2.4)
@@ -2867,7 +2897,7 @@ export async function runCapture(opts) {
     if (!mountWorkspace) {
       if (copyWorkspace) {
         tempWorkspaceCopy = fs.mkdtempSync(path.join(os.tmpdir(), "a11y-ws-"));
-        fs.cpSync(workspaceDir, tempWorkspaceCopy, { recursive: true, dereference: false });
+        fs.cpSync(workspaceDir, tempWorkspaceCopy, { recursive: true, dereference: false, verbatimSymlinks: true });
         mountWorkspace = tempWorkspaceCopy;
       } else {
         mountWorkspace = workspaceDir;
@@ -2919,6 +2949,7 @@ export async function runCapture(opts) {
       pollIntervalMs: effectivePollIntervalMs,
       httpRequest,
       sleepFn,
+      nowFn: opts.nowFn,
       isContainerRunning: async () => {
         const info = await containerRunner.inspect(containerName);
         if (info && info.running === false) {
@@ -3068,7 +3099,7 @@ export async function runCapture(opts) {
 
         try {
           const plans = buildAxeInvocationPlans({
-            url: runtimeUrl,
+            url: urlProbe.actualUrl,
             savePath: axePrimaryScratchAbs,
             extraSavePath: axeExtraAbs,
             axeCoreVersion: String(urlAxeCoreVersion || ""),
@@ -3079,7 +3110,6 @@ export async function runCapture(opts) {
             extraRules: urlPlan.rules,
           });
           const primaryRes = await scannerRunner.runAxe({
-            bin: axeBin,
             args: plans[0].args,
             cwd: scanScratch,
             env: scannerEnv,
@@ -3102,7 +3132,6 @@ export async function runCapture(opts) {
           let extraJson = null;
           if (plans.length > 1) {
             const extraRes = await scannerRunner.runAxe({
-              bin: axeBin,
               args: plans[1].args,
               cwd: scanScratch,
               env: scannerEnv,
@@ -3126,7 +3155,7 @@ export async function runCapture(opts) {
             extraJson = readRegularFileSafe(axeExtraAbs).toString("utf8");
           }
 
-          const mergedAxeJson = parseAndMergeAxeJson(primaryJson, extraJson);
+          const mergedAxeJson = parseAndMergeAxeJson(primaryJson, extraJson, urlProbe.actualUrl);
           writeRegularFileSafe(axeSaveAbs, mergedAxeJson);
           axeWritten = true;
         } catch (err) {
@@ -3149,14 +3178,13 @@ export async function runCapture(opts) {
 
         try {
           const lhArgs = buildLhciCollectArgs({
-            url: runtimeUrl,
+            url: urlProbe.actualUrl,
             viewport,
             emulation: urlEmulation,
             chromePath: verifiedBrowser.resolvedPath,
             numberOfRuns: urlPlan.numberOfRuns,
           });
           const lhRes = await scannerRunner.runLighthouse({
-            bin: lhciBin,
             args: lhArgs,
             cwd: scanScratch,
             env: scannerEnv,
@@ -3174,7 +3202,8 @@ export async function runCapture(opts) {
             const rawLhr = readRegularFileSafe(path.join(lhciDir, lhrFile)).toString("utf8");
             writeRegularFileSafe(lhSaveAbs, rawLhr);
             lhWritten = true;
-            validateLighthouseJson(rawLhr);
+            const lhr = validateLighthouseJson(rawLhr);
+            checkScannerUrl(lhr.finalDisplayedUrl ?? lhr.finalUrl, urlProbe.actualUrl, "Lighthouse");
           }
 
           if (lhRes.exitCode !== 0) {
@@ -3467,7 +3496,8 @@ function isExecutedDirectly() {
 }
 
 if (isExecutedDirectly()) {
-  runCli()
+  const action = process.argv[2] === "--scanner-worker" ? runScannerWorker(process.argv[3]) : runCli();
+  action
     .then((code) => {
       process.exitCode = code;
     })

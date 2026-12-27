@@ -1173,7 +1173,8 @@ export function applyWaivers({
     };
     rawFindings.push(publicFinding);
 
-    if (finding.ruleValid && finding.normalizedUrl !== null) {
+    const knownImpact = BLOCKING_IMPACTS.has(finding.impact) || ADVISORY_IMPACTS.has(finding.impact);
+    if (finding.ruleValid && finding.normalizedUrl !== null && knownImpact) {
       const key = `${repoNormalized}\0${finding.normalizedUrl}\0${finding.rule}`;
       const matched = waiverIndexMap.get(key);
       if (matched) {
