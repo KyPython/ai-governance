@@ -230,7 +230,7 @@ test("A11Y-2.4: ambient runnerEnv drops invalid shell keys/control values while 
       runAxe: async ({ args, env }) => {
         observedScannerEnv = env;
         fs.writeFileSync(path.join(args.dir, args.save), JSON.stringify([{ url: args.url, violations: [] }]));
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, renderedTextLength: 18, stdout: "", stderr: "" };
       },
       runLighthouse: async ({ args, cwd }) => {
         const lhDir = path.join(cwd, ".lighthouseci");
@@ -301,7 +301,7 @@ test("A11Y-2.4: axe pass-1 stages inside scratch so pass-2 failure leaves no par
         if (!args.rules?.includes("label-content-name-mismatch")) {
           pass1SavePath = outPath;
           fs.writeFileSync(outPath, JSON.stringify([{ url: args.url, violations: [] }]));
-          return { exitCode: 0, stdout: "", stderr: "" };
+          return { exitCode: 0, renderedTextLength: 18, stdout: "", stderr: "" };
         }
         return { exitCode: 2, stdout: "", stderr: "pass 2 crashed" };
       },
@@ -799,7 +799,7 @@ test("A11Y-2.4: runCapture rejects pin overrides/retries before container launch
           return { exitCode: 1, stdout: "", stderr: "ETIMEDOUT transient axe error" };
         }
         fs.writeFileSync(path.join(args.dir, args.save), JSON.stringify([{ url: args.url, violations: [] }]));
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, renderedTextLength: 18, stdout: "", stderr: "" };
       },
       runLighthouse: async ({ args, cwd, timeoutMs }) => {
         observedScanTimeouts.push(timeoutMs);
@@ -943,7 +943,7 @@ test("A11Y-2.4: identical commit and rendered output across two independent runs
             ]),
             "utf8",
           );
-          return { exitCode: 0, stdout: `scanned in ${timingMs}ms`, stderr: "" };
+          return { exitCode: 0, renderedTextLength: 18, stdout: `scanned in ${timingMs}ms`, stderr: "" };
         },
         runLighthouse: async ({ args, cwd }) => {
           const lhDir = path.join(cwd, ".lighthouseci");

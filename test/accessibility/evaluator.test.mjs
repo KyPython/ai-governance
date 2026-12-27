@@ -344,6 +344,7 @@ function buildCapturedEvidenceFixture(t, {
       timestamp: "2026-12-15T19:25:00.000Z",
       declaredUrl: u.declaredUrl,
       actualUrl: u.actualUrl ?? u.declaredUrl,
+      renderedTextLength: 24,
       readinessStatus: u.readinessStatus ?? 200,
       readinessCondition: { url: u.declaredUrl, timeoutMs: 5000 },
       readinessPollOutcome: u.readinessPollOutcome ?? "ready",
@@ -592,6 +593,16 @@ describe("A11Y-10.3 / A11Y-10.4 / A11Y-2.1 / A11Y-2.2 / A11Y-2.3: per-URL custod
         url: { declaredUrl: "http://localhost:4173/", emptyRenderedApp: true },
         expectedCode: VERIFY_ERROR_CODES.E_EMPTY_RENDERED_APP,
       },
+      {
+        name: "rendered body measured empty by the scanner",
+        url: { declaredUrl: "http://localhost:4173/", renderedTextLength: 0 },
+        expectedCode: VERIFY_ERROR_CODES.E_EMPTY_RENDERED_APP,
+      },
+      ...[undefined, null, "24", -1, 1.5, Number.MAX_SAFE_INTEGER + 1].map((renderedTextLength) => ({
+        name: `missing or invalid rendered text length ${String(renderedTextLength)}`,
+        url: { declaredUrl: "http://localhost:4173/", extraRecordFields: { renderedTextLength } },
+        expectedCode: VERIFY_ERROR_CODES.E_MISSING_URL_EVIDENCE,
+      })),
       {
         name: "empty DOM nodeCount sentinel",
         url: { declaredUrl: "http://localhost:4173/", domNodeCount: 0 },

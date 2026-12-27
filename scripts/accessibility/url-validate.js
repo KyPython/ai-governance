@@ -182,7 +182,11 @@ export function validateUrlList(urls, options = {}) {
   if (!Array.isArray(urls) || urls.length === 0) {
     throw new UrlValidationError("urls must be a non-empty array of local HTTP URLs", "ERR_INVALID_URL_LIST");
   }
-  return Array.from(urls, (entry) => validateLocalUrl(entry, options));
+  const normalized = Array.from(urls, (entry) => validateLocalUrl(entry, options));
+  if (new Set(normalized).size !== normalized.length) {
+    throw new UrlValidationError("Duplicate normalized preview URL in urls[]", "ERR_DUPLICATE_TARGET");
+  }
+  return normalized;
 }
 
 /**

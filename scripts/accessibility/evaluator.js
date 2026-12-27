@@ -1232,7 +1232,12 @@ function evaluateSingleRecord({ evidenceDir, rec, normDeclared, pathOpts, pushFa
   }
 
   const emptyRecReason = detectEmptyRenderedApp(rec);
-  if (emptyRecReason) {
+  if (rec.toolError !== true && (!Number.isSafeInteger(rec.renderedTextLength) || rec.renderedTextLength < 0)) {
+    addEntryFailure(
+      VERIFY_ERROR_CODES.E_MISSING_URL_EVIDENCE,
+      `Missing or invalid rendered text measurement for '${normDeclared}'`,
+    );
+  } else if (emptyRecReason) {
     addEntryFailure(VERIFY_ERROR_CODES.E_EMPTY_RENDERED_APP, `${normDeclared}: ${emptyRecReason}`);
   }
 

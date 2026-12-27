@@ -26,12 +26,12 @@ env:
   # sha256sum format ("<digest>  <path relative to the gate checkout>"). Update together with the scripts.
   GATE_SCRIPT_SHA256: |
     69969a19d03edbb7331013c45b395b9e190c96f105e7c7c73262d4c3c0a42647  scripts/accessibility/classify.js
-    29b444cf216d2fc8e6df09310018353a8672e44a50d5b3713b38d7aded3f50dc  scripts/accessibility/url-validate.js
+    13ebe760dba1378ef7c9191e86526e13a4d56bf56bf2e445fbc836092971c620  scripts/accessibility/url-validate.js
     baba1e4c7457c8f89ee7f70c3a09a9e401e9d0f5e97658152bd9b4323f247154  scripts/accessibility/waivers.js
-    b4553e9690a398c50a447c1479eeab32250b6f3fe52564c3805d8067495483bd  scripts/accessibility/capture.js
-    52af9fadae07f634c49e19ea752358357b697616adfcc303c29f058e455c9735  scripts/accessibility/evidence.js
+    808314091ffd0727f58993838c40505dbf2782e8ae7884ae1e3ae7ebfb2ccd56  scripts/accessibility/capture.js
+    19cd436e89ebed5f7a5562a026f592aac7ca4c63ed61aba09c20017f8a29ebc4  scripts/accessibility/evidence.js
     fdeb7e00dbbdb2f6fde53a68846ff12b8d894be9fa75290d9903b54daf3d4cc1  scripts/accessibility/summary.js
-    ddb4964c017b3db4d0864a9774e49d84d7eb7dd8c984917961b3f09e0230ee2b  scripts/accessibility/evaluator.js
+    0eaefaeda4bdfbff93cc8c1704e24293ee627a3975ed13b958973025129d64ff  scripts/accessibility/evaluator.js
     87bcaf8cb200a93504bea850facf0a81e99b7bbe5f4498d6b2b6210577d28e50  scripts/accessibility/pin-integrity.js
     8c8e87a5e94a44f6bb4f0dbe3369e7168882c7b9d09a71eff552c9953af4206e  scripts/accessibility/package.json
     02e6ce1f138823ff913f1ab2241b5e063a97add3257dc96d7a6e75fed0875c24  scripts/accessibility/package-lock.json

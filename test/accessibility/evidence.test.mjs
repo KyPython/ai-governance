@@ -6,10 +6,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { evaluateEvidence, VERIFY_ERROR_CODES } from "../../scripts/accessibility/evaluator.js";
 
 import {
   buildAxeInvocationPlans,
   buildLhciCollectArgs,
+  runAxeOnce,
   runCapture,
   runLighthouseOnce,
 } from "../../scripts/accessibility/capture.js";
@@ -789,7 +791,7 @@ test("A11Y-10.1 / A11Y-10.4 / A11Y-2.2 / A11Y-2.4: runCapture scans EVERY url in
           JSON.stringify([{ url: targetUrl, violations, passes: [{ id: "document-title" }] }]),
           "utf8",
         );
-        return { exitCode: 0, stdout: `axe ok ${targetUrl}`, stderr: "" };
+        return { exitCode: 0, renderedTextLength: 18, stdout: `axe ok ${targetUrl}`, stderr: "" };
       },
       runLighthouse: async ({ args, cwd }) => {
         lhCalls.push(args);
@@ -839,6 +841,71 @@ test("A11Y-10.1 / A11Y-10.4 / A11Y-2.2 / A11Y-2.4: runCapture scans EVERY url in
   assert.equal(redirectRec.readinessPollOutcome, "ready");
 });
 
+test("A11Y-10.3: capture and evaluation distinguish a rendered page from an empty shell with clean scans", async (t) => {
+  const root = makeTempDir(t);
+  const workspaceDir = path.join(root, "workspace");
+  fs.mkdirSync(workspaceDir);
+  const port = 45126;
+  const transport = createInMemoryHttpTransport((_req, res) => res.end("<div id='root'></div>"), "127.0.0.1", port);
+  t.after(() => transport.close());
+  const urls = ["http://localhost:4173/mounted", "http://localhost:4173/empty"];
+  const evidenceRoot = path.join(root, "evidence");
+  const commitSha = "6".repeat(40);
+  const visits = [];
+  const result = await runCapture({
+    config: {
+      ui: true, build: "npm run build", preview: "npm run preview", urls,
+      waitOnTimeoutMs: 500, viewport: { width: 1280, height: 720 },
+    },
+    evidenceRoot, workspaceDir, copyWorkspace: false, port,
+    runId: "55004", attempt: 1, commitSha,
+    tools: { ...makePinnedTestBinaries(root), axeCliVersion: "4.14.1", axeCoreVersion: "4.14.1", lhciCliVersion: "0.18.0" },
+    httpRequest: transport.httpRequest,
+    containerRunner: {
+      start: async () => ({ containerId: "cid-55004" }),
+      inspect: async () => ({ running: true }),
+      logs: async () => "",
+      remove: async () => {},
+    },
+    scannerRunner: {
+      runAxe: async ({ args }) => {
+        let page;
+        const driver = {
+          async get(url) { page = url; visits.push(url); },
+          async getCurrentUrl() { return page; },
+          async findElement(locator) {
+            assert.deepEqual(locator, { css: "body" });
+            return { getText: async () => page.endsWith("/empty") ? " \n " : " Hello world " };
+          },
+        };
+        const { report, renderedTextLength } = await runAxeOnce(driver, args.url, async () => ({ url: page, violations: [] }));
+        fs.writeFileSync(path.join(args.dir, args.save), JSON.stringify([report]));
+        return { exitCode: 0, renderedTextLength };
+      },
+      runLighthouse: async ({ args, cwd }) => {
+        const dir = path.join(cwd, ".lighthouseci");
+        fs.mkdirSync(dir);
+        fs.writeFileSync(path.join(dir, "lhr-1.json"), JSON.stringify({
+          finalDisplayedUrl: args.url, categories: { accessibility: { score: 1 } },
+        }));
+        return { exitCode: 0 };
+      },
+    },
+  });
+  assert.equal(result.ok, true, JSON.stringify(result.manifest.stageErrors));
+  assert.deepEqual(visits, result.manifest.records.map((row) => row.actualUrl));
+  assert.deepEqual(result.manifest.records.map((row) => row.renderedTextLength), [11, 0]);
+  assert.doesNotMatch(JSON.stringify(result.manifest), /Hello world/);
+  const verdict = await evaluateEvidence({
+    evidenceDir: evidenceRoot, uploadSucceeded: true, artifactId: "90012",
+    expectedManifestSha256: result.manifestSha256, expectedRunId: "55004",
+    expectedAttempt: 1, expectedHeadSha: commitSha, expectedUrls: urls,
+  });
+  assert.equal(verdict.passed, false);
+  assert.equal(verdict.failureCode, VERIFY_ERROR_CODES.E_EMPTY_RENDERED_APP);
+  assert.deepEqual(verdict.urlResults.map((row) => row.passed), [true, false]);
+});
+
 test("A11Y-1.5: reject scanner navigation drift and missing final URLs in every report", async (t) => {
   const root = makeTempDir(t);
   const workspaceDir = path.join(root, "workspace");
@@ -875,7 +942,7 @@ test("A11Y-1.5: reject scanner navigation drift and missing final URLs in every 
         if (url.endsWith("/extra") && args.rules) url = "http://127.0.0.1:45126/extra";
         if (url.endsWith("/missing-axe")) url = undefined;
         fs.writeFileSync(path.join(args.dir, args.save), JSON.stringify([{ url, violations: [] }]));
-        return { exitCode: 0 };
+        return { exitCode: 0, renderedTextLength: 18 };
       },
       runLighthouse: async ({ args, cwd }) => {
         let finalDisplayedUrl = args.url;
@@ -953,7 +1020,7 @@ test("A11Y-10.1 / A11Y-10.2 / A11Y-2.4: Lighthouse runtimeError, failed scanner 
       runAxe: async ({ args }) => {
         const outPath = path.join(args.dir, args.save);
         fs.writeFileSync(outPath, JSON.stringify([{ url: args.url, violations: [] }]), "utf8");
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, renderedTextLength: 18, stdout: "", stderr: "" };
       },
       runLighthouse: async ({ args, cwd }) => {
         lhAttempts += 1;

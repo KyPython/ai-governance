@@ -17,6 +17,7 @@ import {
   validateContainerMount,
   verifyBinaryDigest,
   waitForReadiness,
+  withPreviewNetwork,
 } from "../../scripts/accessibility/capture.js";
 import { sha256Bytes, sha256File } from "../../scripts/accessibility/evidence.js";
 
@@ -51,6 +52,30 @@ test("A11Y-1.5: readiness cannot accept a late response or give each redirect a 
   assert.equal(result.ready, false);
   assert.equal(result.pollOutcome, "timeout");
   assert.deepEqual(timeouts, [30, 10]);
+});
+
+test("A11Y-1.5: both browsers can connect directly only to the approved HTTP preview port", async () => {
+  const url = "http://127.0.0.1:45123/about?x=1#content";
+  const args = { url, chromeOptions: ["window-size=1280,720"], settings: { onlyCategories: ["accessibility"] } };
+  let proxy;
+  const probe = () => new Promise((resolve, reject) => {
+    const req = http.get(proxy, { agent: false, path: "http://127.0.0.1:45124/blocked" }, resolve);
+    req.on("error", reject);
+    req.setTimeout(2000, () => req.destroy(new Error("timeout")));
+  });
+  await assert.rejects(withPreviewNetwork(args, async (locked) => {
+    const [windowSize, server, bypass] = locked.chromeOptions;
+    assert.equal(windowSize, "window-size=1280,720");
+    assert.match(server, /^proxy-server=http:\/\/127\.0\.0\.1:\d+$/);
+    assert.equal(bypass, "proxy-bypass-list=<-loopback>;http://127.0.0.1:45123");
+    assert.equal(locked.settings.chromeFlags, `--${server} --${bypass}`);
+    assert.deepEqual(locked.settings.onlyCategories, ["accessibility"]);
+    proxy = new URL(server.slice("proxy-server=".length));
+    await assert.rejects(probe(), { code: "ECONNRESET" });
+    throw new Error("scanner failed");
+  }), /scanner failed/);
+  await assert.rejects(probe(), { code: "ECONNREFUSED" });
+  await assert.rejects(withPreviewNetwork({ url: "https://example.org/" }, assert.fail), /http/i);
 });
 
 test("A11Y-1.8: allocateLoopbackPort allocates an ephemeral loopback TCP port on 127.0.0.1", async () => {
@@ -502,7 +527,7 @@ test("A11Y-1.5 / A11Y-1.7 / A11Y-1.8: tampered driver binary aborts BEFORE conta
     scannerRunner: {
       runAxe: async () => {
         scannerInvoked = true;
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, renderedTextLength: 18, stdout: "", stderr: "" };
       },
       runLighthouse: async () => {
         scannerInvoked = true;
@@ -531,7 +556,7 @@ test("A11Y-1.5 / A11Y-1.7 / A11Y-1.8: tampered driver binary aborts BEFORE conta
   t.after(() => transport.close());
 
   const timeline = [];
-  const cleanRes = await runCapture({
+  const cleanOptions = {
     config: {
       ui: true,
       build: "npm run build",
@@ -570,7 +595,7 @@ test("A11Y-1.5 / A11Y-1.7 / A11Y-1.8: tampered driver binary aborts BEFORE conta
       runAxe: async ({ args }) => {
         timeline.push("scan.axe");
         fs.writeFileSync(path.join(args.dir, args.save), JSON.stringify([{ url: args.url, violations: [] }]));
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, renderedTextLength: 18, stdout: "", stderr: "" };
       },
       runLighthouse: async ({ args, cwd }) => {
         timeline.push("scan.lhci");
@@ -580,8 +605,8 @@ test("A11Y-1.5 / A11Y-1.7 / A11Y-1.8: tampered driver binary aborts BEFORE conta
         return { exitCode: 0, stdout: "", stderr: "" };
       },
     },
-  });
-
+  };
+  const cleanRes = await runCapture(cleanOptions);
   assert.equal(cleanRes.ok, true);
   assert.equal(cleanRes.manifestSha256, sha256File(cleanRes.manifestPath));
   const rmIdx = timeline.indexOf("docker.rm.executed");
@@ -591,6 +616,44 @@ test("A11Y-1.5 / A11Y-1.7 / A11Y-1.8: tampered driver binary aborts BEFORE conta
   assert.notEqual(digestIdx, -1);
   assert.notEqual(manifestIdx, -1);
   assert.equal(rmIdx < digestIdx && digestIdx < manifestIdx, true, `unexpected timeline: ${timeline.join(" -> ")}`);
+
+  await t.test("unconfirmed removal leaves only diagnostics in the upload directory", async () => {
+    const evidenceRoot = path.join(root, "removal-failed");
+    const events = [];
+    let scansFinished = false;
+    await assert.rejects(runCapture({
+      ...cleanOptions,
+      evidenceRoot,
+      runId: "60004",
+      onEvent: (event) => events.push(event),
+      containerRunner: {
+        ...cleanOptions.containerRunner,
+        async remove() {
+          scansFinished = events.includes("scans.completed");
+          throw new Error("Docker did not confirm removal");
+        },
+      },
+    }), { code: "ERR_UNCONFIRMED_TEARDOWN" });
+    assert.equal(scansFinished, true);
+    assert.ok(!events.includes("digest.finalizing") && !events.includes("manifest.written"));
+    assert.deepEqual(fs.readdirSync(evidenceRoot), ["stage-errors.log"]);
+    assert.match(fs.readFileSync(path.join(evidenceRoot, "stage-errors.log"), "utf8"), /cleanup.*did not confirm removal/);
+  });
+
+  await t.test("ambiguous launch failure cannot produce an evidence manifest", async () => {
+    const evidenceRoot = path.join(root, "launch-failed");
+    await assert.rejects(runCapture({
+      ...cleanOptions,
+      evidenceRoot,
+      runId: "60005",
+      containerRunner: {
+        ...cleanOptions.containerRunner,
+        async start() { throw new Error("Docker lost connection during launch"); },
+      },
+    }), { code: "ERR_UNCONFIRMED_TEARDOWN" });
+    assert.deepEqual(fs.readdirSync(evidenceRoot), ["stage-errors.log"]);
+    assert.match(fs.readFileSync(path.join(evidenceRoot, "stage-errors.log"), "utf8"), /lost connection/);
+  });
 
   // Off-origin redirect during scan probe must reject BEFORE invoking scanners and still clean up container
   let evilScanned = false;
@@ -627,7 +690,7 @@ test("A11Y-1.5 / A11Y-1.7 / A11Y-1.8: tampered driver binary aborts BEFORE conta
     scannerRunner: {
       runAxe: async () => {
         evilScanned = true;
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, renderedTextLength: 18, stdout: "", stderr: "" };
       },
       runLighthouse: async () => {
         evilScanned = true;
@@ -768,7 +831,7 @@ process.stdout.write(JSON.stringify({
     scannerRunner: {
       runAxe: async ({ args }) => {
         fs.writeFileSync(path.join(args.dir, args.save), JSON.stringify([{ url: args.url, violations: [] }]));
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, renderedTextLength: 18, stdout: "", stderr: "" };
       },
       runLighthouse: async ({ args, cwd }) => {
         const lhDir = path.join(cwd, ".lighthouseci");

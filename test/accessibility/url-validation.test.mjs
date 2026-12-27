@@ -147,6 +147,19 @@ describe("A11Y-1.5: validateLocalUrl", () => {
 });
 
 describe("A11Y-1.5: validateUrlList and validateTargetUrls (argv separation and wait_on)", () => {
+  it("A11Y-1.5 / A11Y-10.3: reject duplicate normalized scan targets before planning evidence", () => {
+    for (const urls of [
+      ["http://localhost:4173", "http://localhost:4173/"],
+      ["http://localhost/page", "http://LOCALHOST:80/dir/../page"],
+      ["http://127.0.0.1:4173/#app", "http://127.0.0.1:4173/#app"],
+    ]) {
+      assert.throws(() => validateTargetUrls({ urls }), (err) =>
+        err instanceof UrlValidationError && err.code === "ERR_DUPLICATE_TARGET");
+    }
+    const urls = ["http://localhost/view?a", "http://localhost/view?b", "http://localhost/view?b#section"];
+    assert.deepEqual(validateTargetUrls({ urls, wait_on: urls[0] }).urls, urls);
+  });
+
   it("A11Y-1.5: parses urls[] and optional wait_on and returns separate normalized URL string arrays (never space-joined)", () => {
     const result = validateTargetUrls({
       urls: [

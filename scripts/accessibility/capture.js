@@ -31,7 +31,6 @@ import {
   isSameOrInside,
   readRegularFileSafe,
   recordUrlEvidence,
-  resolveUrlEvidenceDir,
   sha256Bytes,
   writeGithubOutputSafe,
   writeRegularFileSafe,
@@ -2120,6 +2119,7 @@ export function normalizeDeterministicVerdictInput(input, options = {}) {
         readinessStatus: rec.readinessStatus ?? null,
         readinessCondition: rec.readinessCondition ?? null,
         readinessPollOutcome: rec.readinessPollOutcome ?? null,
+        renderedTextLength: rec.renderedTextLength ?? null,
         axeExitCode: rec.axeExitCode ?? null,
         lighthouseExitCode: rec.lighthouseExitCode ?? null,
         axeCliVersion: rec.axeCliVersion ?? null,
@@ -2516,6 +2516,29 @@ function createDefaultContainerRunner() {
 }
 
 /**
+ * Measure the page in the same browser navigation that axe inspects. WebDriver
+ * returns visible text, excluding hidden scripts and styles. Retain only its length.
+ */
+export async function runAxeOnce(driver, url, analyze) {
+  await driver.get(url);
+  checkScannerUrl(await driver.getCurrentUrl(), url, "axe");
+  const report = await analyze();
+  checkScannerUrl(report.url, url, "axe");
+  const body = await driver.findElement({ css: "body" });
+  const renderedTextLength = (await body.getText()).trim().length;
+  checkScannerUrl(await driver.getCurrentUrl(), url, "axe");
+  return { report, renderedTextLength };
+}
+
+function readRenderedTextLength(result) {
+  const length = result.renderedTextLength;
+  if (!Number.isSafeInteger(length) || length < 0) {
+    throw new CaptureError("Missing or invalid rendered text measurement", "ERR_RENDERED_TEXT");
+  }
+  return length;
+}
+
+/**
  * LHCI 0.18.0's collect command calls runUntilSuccess even for numberOfRuns=1.
  * Use its single-attempt API so the first browser failure reaches the verdict.
  */
@@ -2525,24 +2548,71 @@ export async function runLighthouseOnce(runner, { url, settings, chromePath, num
 }
 
 /**
+ * Chrome repeats the probe's request and may get a different redirect. Route
+ * HTTP(S) through a local listener that only drops connections, with no DIRECT
+ * fallback. Subtract Chrome's implicit loopback exceptions before permitting
+ * exactly the preview origin. The driver and DevTools run outside this policy.
+ * https://chromium.googlesource.com/chromium/src/+/HEAD/net/docs/proxy.md
+ */
+export async function withPreviewNetwork(args, launch) {
+  const url = validateLocalUrl(args.url);
+  const target = new URL(url);
+  if (target.hostname !== "127.0.0.1" ||
+      args.chromeOptions?.some((option) => !/^window-size=\d+,\d+$/.test(option))) {
+    throw new CaptureError("Expected a loopback scanner target and trusted browser options", "ERR_INVALID_CONFIG");
+  }
+  const deny = net.createServer((socket) => socket.destroy());
+  await new Promise((resolve, reject) => {
+    deny.once("error", reject);
+    deny.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const policy = [
+      `proxy-server=http://127.0.0.1:${deny.address().port}`,
+      `proxy-bypass-list=<-loopback>;http://127.0.0.1:${target.port || "80"}`,
+    ];
+    return await launch({
+      ...args,
+      url,
+      chromeOptions: [...(args.chromeOptions ?? []), ...policy],
+      settings: { ...args.settings, chromeFlags: policy.map((flag) => `--${flag}`).join(" ") },
+    });
+  } finally {
+    await new Promise((resolve) => deny.close(resolve));
+  }
+}
+
+async function runScannerWorker(kind) {
+  const args = JSON.parse(fs.readFileSync(0, "utf8"));
+  return withPreviewNetwork(args, (locked) => runPinnedScanner(kind, locked));
+}
+
+/**
  * Load only the gate's locked packages. Both CLI entry points otherwise lose
  * information in their command-line parsers or retry a failed measurement.
  */
-async function runScannerWorker(kind) {
+async function runPinnedScanner(kind, args) {
   const require = createRequire(import.meta.url);
-  const args = JSON.parse(fs.readFileSync(0, "utf8"));
-  const url = validateLocalUrl(args.url);
+  const { url } = args;
   if (kind === "axe") {
-    const axe = require("./node_modules/@axe-core/cli/dist/src/bin/index.js").default;
+    const { startDriver } = require("./node_modules/@axe-core/cli/dist/src/lib/webdriver.js");
+    const { saveOutcome } = require("./node_modules/@axe-core/cli");
+    const AxeBuilder = require("./node_modules/@axe-core/webdriverjs");
     const { tags, rules, chromeOptions, chromePath, chromedriverPath, save, dir, timeout } = args;
     if (fs.realpathSync(dir) !== process.cwd() || !["axe-primary.json", "axe-extra.json"].includes(save)) {
       throw new CaptureError("Invalid axe scratch destination", "ERR_INVALID_PATH");
     }
-    await axe([url], {
-      tags, rules, chromeOptions, chromePath, chromedriverPath, save, dir, timeout,
-      axeSource: require.resolve("./node_modules/axe-core/axe.js"),
-      reporter: true,
-    });
+    const driver = await startDriver({ browser: "chrome-headless", chromeOptions, chromePath, chromedriverPath, timeout });
+    try {
+      const axe = new AxeBuilder(driver);
+      if (tags) axe.withTags(tags);
+      else axe.withRules(rules);
+      const { report, renderedTextLength } = await runAxeOnce(driver, url, () => axe.analyze());
+      saveOutcome([report], save, dir);
+      process.stdout.write(JSON.stringify({ renderedTextLength }));
+    } finally {
+      await driver.quit();
+    }
   } else if (kind === "lighthouse") {
     const LighthouseRunner = require("./node_modules/@lhci/cli/src/collect/node-runner.js");
     const lhr = await runLighthouseOnce(new LighthouseRunner(), { ...args, url });
@@ -2590,7 +2660,11 @@ function createDefaultScannerRunner() {
   };
   return {
     async runAxe(opts) {
-      return runProc("axe", opts);
+      const result = runProc("axe", opts);
+      if (result.exitCode === 0) {
+        result.renderedTextLength = readRenderedTextLength(JSON.parse(result.stdout));
+      }
+      return result;
     },
     async runLighthouse(opts) {
       return runProc("lighthouse", opts);
@@ -2786,11 +2860,13 @@ export async function runCapture(opts) {
   let verifiedDriver = null;
   let hostPort = null;
   let containerStarted = false;
+  let teardownConfirmed = true;
   let tempWorkspaceCopy = null;
   let deterministicPins = null;
   let scanPlan = null;
   const scratchDirs = [];
   const pendingRecords = [];
+  let records;
   const containerName = `a11y-preview-${String(runId).replace(/[^A-Za-z0-9_.-]/g, "_")}-${String(attempt)}`;
 
   let axeCliVersion = tools?.axeCliVersion ?? null;
@@ -2929,6 +3005,8 @@ export async function runCapture(opts) {
 
     // 6. Start container, poll readiness, and scan EVERY URL
     try {
+      // A disconnected Docker client may leave a running preview even if start throws.
+      teardownConfirmed = false;
       await containerRunner.start(dockerArgs, {
         containerName,
         hostPort,
@@ -2984,15 +3062,6 @@ export async function runCapture(opts) {
         const runtimeUrl = rewriteUrlToLoopbackPort(declaredUrl, hostPort);
         const expectedOrigin = `http://127.0.0.1:${hostPort}`;
 
-        const dirInfo = resolveUrlEvidenceDir({
-          evidenceRoot: safeEvidenceRoot,
-          url: declaredUrl,
-          runId,
-          attempt,
-          workspaceDir,
-          gateDir,
-        });
-
         let urlProbe;
         try {
           urlProbe = await probeLocalUrlRedirectBoundary(runtimeUrl, {
@@ -3006,7 +3075,7 @@ export async function runCapture(opts) {
             url: declaredUrl,
           });
           pendingRecords.push(
-            recordUrlEvidence({
+            {
               evidenceRoot: safeEvidenceRoot,
               workspaceDir,
               gateDir,
@@ -3037,7 +3106,7 @@ export async function runCapture(opts) {
               toolError: true,
               toolErrorReason: err.message,
               hashFiles: false,
-            }),
+            },
           );
           continue;
         }
@@ -3046,7 +3115,7 @@ export async function runCapture(opts) {
           const msg = `Declared URL ${declaredUrl} returned HTTP ${urlProbe.status} (post-redirect ${urlProbe.actualUrl})`;
           logStageFailure("readiness", msg, { url: declaredUrl });
           pendingRecords.push(
-            recordUrlEvidence({
+            {
               evidenceRoot: safeEvidenceRoot,
               workspaceDir,
               gateDir,
@@ -3074,7 +3143,7 @@ export async function runCapture(opts) {
               toolError: true,
               toolErrorReason: msg,
               hashFiles: false,
-            }),
+            },
           );
           continue;
         }
@@ -3088,13 +3157,14 @@ export async function runCapture(opts) {
         const scannerEnv = sanitizeContainerEnv(runnerEnv, { ambient: true });
 
         // Run @axe-core/cli for this URL (stage pass 1 in scratch before committing to evidence dir)
-        const axeSaveAbs = path.join(dirInfo.absDir, "axe-report.json");
+        const axeSaveAbs = path.join(scanScratch, "axe-report.json");
         const axePrimaryScratchAbs = path.join(scanScratch, "axe-primary.json");
         const axeExtraAbs = path.join(scanScratch, "axe-extra.json");
         let axeExitCode = null;
         let axeStdout = "";
         let axeStderr = "";
         let axeToolErr = null;
+        let renderedTextLength = null;
         let axeWritten = false;
 
         try {
@@ -3128,6 +3198,7 @@ export async function runCapture(opts) {
             throw new CaptureError(`@axe-core/cli did not produce ${axePrimaryScratchAbs}`, "ERR_AXE_NO_REPORT");
           }
           const primaryJson = readRegularFileSafe(axePrimaryScratchAbs).toString("utf8");
+          renderedTextLength = readRenderedTextLength(primaryRes);
 
           let extraJson = null;
           if (plans.length > 1) {
@@ -3153,6 +3224,8 @@ export async function runCapture(opts) {
               );
             }
             extraJson = readRegularFileSafe(axeExtraAbs).toString("utf8");
+            // An empty supplemental pass must also keep this target blocked.
+            renderedTextLength = Math.min(renderedTextLength, readRenderedTextLength(extraRes));
           }
 
           const mergedAxeJson = parseAndMergeAxeJson(primaryJson, extraJson, urlProbe.actualUrl);
@@ -3169,7 +3242,7 @@ export async function runCapture(opts) {
         }
 
         // Run @lhci/cli for this URL (never skipped if axe ran, never falls back to '0')
-        const lhSaveAbs = path.join(dirInfo.absDir, "lighthouse-report.json");
+        const lhSaveAbs = path.join(scanScratch, "lighthouse-report.json");
         let lighthouseExitCode = null;
         let lighthouseStdout = "";
         let lighthouseStderr = "";
@@ -3229,7 +3302,7 @@ export async function runCapture(opts) {
         const toolErrorReason = [axeToolErr, lhToolErr].filter(Boolean).join("; ") || null;
 
         pendingRecords.push(
-          recordUrlEvidence({
+          {
             evidenceRoot: safeEvidenceRoot,
             workspaceDir,
             gateDir,
@@ -3243,8 +3316,9 @@ export async function runCapture(opts) {
             readinessStatus: urlProbe.status,
             readinessCondition: urlReadinessCondition,
             readinessPollOutcome: "ready",
-            rawAxeReportFile: axeWritten ? axeSaveAbs : null,
-            rawLighthouseReportFile: lhWritten ? lhSaveAbs : null,
+            renderedTextLength,
+            axeScratch: axeWritten ? axeSaveAbs : null,
+            lighthouseScratch: lhWritten ? lhSaveAbs : null,
             axeExitCode,
             lighthouseExitCode,
             axeStdout,
@@ -3265,7 +3339,7 @@ export async function runCapture(opts) {
             toolError: hasUrlToolError,
             toolErrorReason,
             hashFiles: false,
-          }),
+          },
         );
       }
       onEvent("scans.completed", { recordCount: pendingRecords.length });
@@ -3275,20 +3349,35 @@ export async function runCapture(opts) {
       logStageFailure("capture", err instanceof Error ? err.message : String(err));
     }
   } finally {
-    // CRITICAL A11Y-1.8: Stop & remove preview container (`docker rm -f`) BEFORE hashing raw reports!
-    if (containerStarted) {
-      try {
-        await containerRunner.remove(containerName);
-        onEvent("container.removed", { containerName });
-      } catch (err) {
-        logStageFailure("cleanup", `Failed to remove container '${containerName}': ${err.message}`);
+    // The workflow always uploads the evidence directory. Keep raw reports
+    // outside it until Docker confirms teardown, even if the scan succeeded.
+    try {
+      if (containerStarted) {
+        try {
+          await containerRunner.remove(containerName);
+          teardownConfirmed = true;
+          onEvent("container.removed", { containerName });
+        } catch (err) {
+          logStageFailure("cleanup", `Failed to remove container '${containerName}': ${err.message}`);
+        }
       }
-    }
-    if (tempWorkspaceCopy) {
-      fs.rmSync(tempWorkspaceCopy, { recursive: true, force: true });
-    }
-    for (const d of scratchDirs) {
-      fs.rmSync(d, { recursive: true, force: true });
+      if (!teardownConfirmed) {
+        throw new CaptureError("Preview teardown unconfirmed; evidence withheld", "ERR_UNCONFIRMED_TEARDOWN");
+      }
+      records = pendingRecords.map(({ axeScratch, lighthouseScratch, ...metadata }) =>
+        recordUrlEvidence({
+          ...metadata,
+          rawAxeReportBytes: axeScratch ? readRegularFileSafe(axeScratch) : null,
+          rawLighthouseReportBytes: lighthouseScratch ? readRegularFileSafe(lighthouseScratch) : null,
+        }),
+      );
+    } finally {
+      if (tempWorkspaceCopy) {
+        fs.rmSync(tempWorkspaceCopy, { recursive: true, force: true });
+      }
+      for (const d of scratchDirs) {
+        fs.rmSync(d, { recursive: true, force: true });
+      }
     }
   }
 
@@ -3302,7 +3391,7 @@ export async function runCapture(opts) {
     attempt,
     commitSha,
     timestamp: nowIso(),
-    records: pendingRecords,
+    records,
     stageErrors,
     toolVersions: {
       axeCliVersion,
