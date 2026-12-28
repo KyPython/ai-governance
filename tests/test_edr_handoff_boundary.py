@@ -92,11 +92,145 @@ _DUPLICATE_DISPATCHER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "direct_spec_handoff_dispatch",
         re.compile(
-            r"\bgh\s+workflow\s+run\b[^\n#]*\bspec-handoff\.ya?ml\b"
+            r"\bgh\s+workflow\s+run\b.*?\bspec-handoff\.ya?ml\b"
             r"|/actions/workflows/spec-handoff\.ya?ml/dispatches\b"
         ),
     ),
 )
+
+
+def _strip_shell_comments(text: str) -> str:
+    """Strip shell/YAML `#` comments quote-aware, joining backslash continuations.
+
+    A `#` starts a comment only outside single/double quotes and only when at
+    the start of the text or preceded by whitespace or shell separators. `#`
+    inside quoted arguments (for example a multiline `--body '...'` holding a
+    spec-task marker) is preserved. Backslash-newline outside single quotes is
+    joined to a single space so split `gh workflow run \\` invocations match.
+    """
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if escaped:
+            out.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            nxt = text[i + 1] if i + 1 < n else ""
+            if nxt == "\n":
+                out.append(" ")
+                i += 2
+                while i < n and text[i] in (" ", "\t"):
+                    i += 1
+                continue
+            if nxt == "\r" and i + 2 < n and text[i + 2] == "\n":
+                out.append(" ")
+                i += 3
+                while i < n and text[i] in (" ", "\t"):
+                    i += 1
+                continue
+            escaped = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "#" and not in_single and not in_double:
+            prev = text[i - 1] if i > 0 else "\n"
+            if prev in (" ", "\t", "\n", ";", "&", "|", "(", "{", "<", ">", "`", "$"):
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _remove_quoted_spans(text: str) -> str:
+    """Replace single/double-quoted spans with spaces (keeping newlines).
+
+    Dispatch invocations inside quoted prose (for example
+    `echo "Do not use gh workflow run spec-handoff.yml"`) must not flag as
+    duplicate dispatchers, while markers inside quotes stay visible to the
+    marker matcher which runs before this step.
+    """
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            out.append(" " if ch != "\n" else "\n")
+            escaped = False
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            out.append(" ")
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            out.append(" ")
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            out.append(" ")
+            continue
+        if in_single or in_double:
+            out.append(" " if ch != "\n" else "\n")
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _dispatch_matchable_text(executable_text: str) -> str:
+    """Return de-quoted text for gh/REST dispatch matching (comments already stripped)."""
+    return _remove_quoted_spans(_strip_shell_comments(executable_text))
+
+
+_QUOTE_EXEMPT_DISPATCH_LABELS = frozenset({"direct_spec_handoff_dispatch"})
+_QUOTED_SIGNAL_LABELS = frozenset(
+    {"CODEX_TRIGGER_PAT", "codex_implement_trigger", "spec_task_marker"}
+)
+
+
+def _executable_contains_dispatch(executable_text: str) -> bool:
+    """True when executable text holds a real (unquoted, uncommented) gh/REST dispatch.
+
+    Secret/marker/codex signals (``CODEX_TRIGGER_PAT``, ``codex_implement_trigger``,
+    ``spec_task_marker``) still match inside quotes via :func:`_executable_contains_marker`
+    or raw-pattern checks, preserving existing fail-closed substitute-trigger coverage.
+    """
+    matchable = _dispatch_matchable_text(executable_text)
+    for label, pattern in _DUPLICATE_DISPATCHER_PATTERNS:
+        if label not in _QUOTE_EXEMPT_DISPATCH_LABELS:
+            continue
+        if pattern.search(matchable):
+            return True
+    return False
+
+
+def _executable_contains_marker(executable_text: str) -> bool:
+    """True when executable text holds a spec-task marker (quotes preserved)."""
+    stripped = _strip_shell_comments(executable_text)
+    marker_pat = dict(_DUPLICATE_DISPATCHER_PATTERNS).get("spec_task_marker")
+    return bool(marker_pat is not None and marker_pat.search(stripped))
 
 _FORBIDDEN_GOVERNANCE_MERGE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("gh_pr_merge", re.compile(r"\bgh\s+pr\s+merge\b")),
@@ -196,10 +330,10 @@ def _extract_workflow_executable_text(workflow_text: str) -> str:
                 _collect_mapping_values(step.get("with"))
                 run_body = step.get("run")
                 if isinstance(run_body, str):
-                    for raw_line in run_body.splitlines():
-                        if raw_line.lstrip().startswith("#"):
-                            continue
-                        chunks.append(raw_line)
+                    cleaned_run = _strip_shell_comments(run_body)
+                    for cleaned_line in cleaned_run.splitlines():
+                        if cleaned_line.strip():
+                            chunks.append(cleaned_line)
     return "\n".join(chunks)
 
 
@@ -385,12 +519,26 @@ def _is_valid_workflow_trigger(trigger: Any) -> bool:
             _is_clean_str(ev) and bool(_WORKFLOW_EVENT_RE.fullmatch(ev)) for ev in trigger
         )
     if isinstance(trigger, dict):
-        return bool(trigger) and all(
-            _is_clean_str(ev)
-            and bool(_WORKFLOW_EVENT_RE.fullmatch(ev))
-            and (cfg is None or isinstance(cfg, dict))
-            for ev, cfg in trigger.items()
-        )
+        if not trigger:
+            return False
+        for ev, cfg in trigger.items():
+            if not (_is_clean_str(ev) and bool(_WORKFLOW_EVENT_RE.fullmatch(ev))):
+                return False
+            if ev == "schedule":
+                if not (
+                    isinstance(cfg, list)
+                    and bool(cfg)
+                    and all(
+                        isinstance(item, dict)
+                        and _is_clean_str(item.get("cron"))
+                        for item in cfg
+                    )
+                ):
+                    return False
+                continue
+            if not (cfg is None or isinstance(cfg, dict)):
+                return False
+        return True
     return False
 
 
@@ -431,12 +579,7 @@ def _classify_handoff_workflow(path: Path) -> str | None:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return "UNREADABLE_WORKFLOW_FILE"
-    non_comment = [
-        line.strip()
-        for line in text.splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    ]
-    if not non_comment:
+    if not _strip_shell_comments(text).strip():
         return "MISSING_HANDOFF_WORKFLOW"
     try:
         doc = _load_strict_yaml(text)
@@ -446,9 +589,15 @@ def _classify_handoff_workflow(path: Path) -> str | None:
         return "INVALID_HANDOFF_WORKFLOW"
 
     # YAML 1.1 parses bare `on:` as boolean True unless quoted; reject dual keys or invalid events.
+    # NOTE: `True in doc` uses Python equality (1 == True, 1.0 == True), so an
+    # integer/float `1:` key alone must not be mistaken for a boolean trigger.
     if "on" in doc and True in doc:
         return "INVALID_HANDOFF_WORKFLOW"
-    trigger = doc.get("on", doc.get(True))
+    if "on" in doc:
+        trigger = doc["on"]
+    else:
+        bool_on_values = [v for k, v in doc.items() if type(k) is bool and k is True]
+        trigger = bool_on_values[0] if bool_on_values else None
     if not _is_valid_workflow_trigger(trigger):
         return "INVALID_HANDOFF_WORKFLOW"
 
@@ -506,10 +655,23 @@ def _scan_workflows_for_duplicates(repo_root: Path) -> tuple[list[str], list[str
             continue
         if path.name == "spec-handoff.yml":
             continue
-        non_comment_text = "\n".join(
-            line for line in text.splitlines() if not line.lstrip().startswith("#")
-        )
-        if any(pattern.search(non_comment_text) for _, pattern in _DUPLICATE_DISPATCHER_PATTERNS):
+        stripped = _strip_shell_comments(text)
+        matchable = _remove_quoted_spans(stripped)
+        has_quoted_signal = False
+        for label, pattern in _DUPLICATE_DISPATCHER_PATTERNS:
+            if label not in _QUOTED_SIGNAL_LABELS:
+                continue
+            if pattern.search(stripped):
+                has_quoted_signal = True
+                break
+        has_dispatch = False
+        for label, pattern in _DUPLICATE_DISPATCHER_PATTERNS:
+            if label not in _QUOTE_EXEMPT_DISPATCH_LABELS:
+                continue
+            if pattern.search(matchable):
+                has_dispatch = True
+                break
+        if has_quoted_signal or has_dispatch:
             duplicates.append(rel)
     return (duplicates, unreadable)
 
@@ -888,7 +1050,7 @@ class TestEdrHandoffBoundary(unittest.TestCase):
         )
         direct_dispatch_exec = _extract_workflow_executable_text(direct_dispatch_wf)
         self.assertTrue(
-            any(pat.search(direct_dispatch_exec) for _, pat in _DUPLICATE_DISPATCHER_PATTERNS),
+            _executable_contains_dispatch(direct_dispatch_exec),
             "Direct `gh workflow run spec-handoff.yml` must be flagged as handoff dispatch",
         )
         benign_prose_wf = (
@@ -902,7 +1064,7 @@ class TestEdrHandoffBoundary(unittest.TestCase):
         )
         benign_prose_exec = _extract_workflow_executable_text(benign_prose_wf)
         self.assertFalse(
-            any(pat.search(benign_prose_exec) for _, pat in _DUPLICATE_DISPATCHER_PATTERNS),
+            _executable_contains_dispatch(benign_prose_exec),
             "Non-dispatch prose mentioning spec-handoff.yml must not be flagged",
         )
 
@@ -1738,6 +1900,91 @@ class TestEdrHandoffBoundary(unittest.TestCase):
             self.assertNotEqual(
                 link_snap, retargeted_snap, "retargeted/dangling symlink must change _snapshot_tree"
             )
+
+    def test_EDR_review_hardening_coderabbit_minors(self) -> None:
+        """EDR-08.1/EDR-10.1: CodeRabbit review hardening (continuations, comments, triggers)."""
+        # 1. Backslash-continued dispatch invocations must flag (both arg orders).
+        for continued_run in (
+            "gh workflow run \\\n  spec-handoff.yml --ref main",
+            "gh workflow run \\\n  --ref main spec-handoff.yml",
+        ):
+            with self.subTest(continued=continued_run[:24]):
+                indented = continued_run.replace("\n", "\n          ")
+                wf = (
+                    "name: X\non: workflow_dispatch\njobs:\n  a:\n"
+                    "    runs-on: ubuntu-latest\n    steps:\n"
+                    f"      - run: |\n          {indented}\n"
+                )
+                exe = _extract_workflow_executable_text(wf)
+                self.assertTrue(
+                    _executable_contains_dispatch(exe),
+                    "split dispatch must flag",
+                )
+
+        # 2. YAML comments and quoted prose must not flag.
+        for harmless_run in (
+            "echo ok # gh workflow run spec-handoff.yml",
+            'echo "Do not use gh workflow run spec-handoff.yml"',
+        ):
+            with self.subTest(harmless=harmless_run[:20]):
+                wf = (
+                    "name: X\non: workflow_dispatch\njobs:\n  a:\n"
+                    "    runs-on: ubuntu-latest\n    steps:\n"
+                    f"      - run: {harmless_run}\n"
+                )
+                exe = _extract_workflow_executable_text(wf)
+                self.assertFalse(
+                    _executable_contains_dispatch(exe),
+                    "comment/prose must not flag",
+                )
+
+        # 3. Required schedule list shape (HANDOFF-1.2) must validate; malformed stays invalid.
+        with self.subTest(case="schedule-list"):
+            self.assertTrue(
+                _is_valid_workflow_trigger(
+                    {"schedule": [{"cron": "0 * * * *"}], "workflow_dispatch": None}
+                )
+            )
+        with self.subTest(case="schedule-malformed"):
+            self.assertFalse(_is_valid_workflow_trigger({"schedule": [{"bad": 1}]}))
+            self.assertFalse(_is_valid_workflow_trigger({"schedule": "0 * * * *"}))
+
+        # 4. Integer/float `1:` keys must not select a trigger; bare `on:` still works.
+        with self.subTest(case="int-key"):
+            doc: dict[Any, Any] = {1: "workflow_dispatch"}
+            trigger = (
+                doc["on"]
+                if "on" in doc
+                else next(
+                    (v for k, v in doc.items() if type(k) is bool and k is True),
+                    None,
+                )
+            )
+            self.assertIsNone(trigger)
+            self.assertFalse(_is_valid_workflow_trigger(trigger))
+        with self.subTest(case="bare-on"):
+            bare = _load_strict_yaml("on:\n  workflow_dispatch:\n")
+            trigger = (
+                bare["on"]
+                if "on" in bare
+                else next(
+                    (v for k, v in bare.items() if type(k) is bool and k is True),
+                    None,
+                )
+            )
+            self.assertTrue(_is_valid_workflow_trigger(trigger))
+
+        # 5. Marker inside a multiline quoted `--body` must survive comment filtering.
+        with self.subTest(case="quoted-marker"):
+            wf = (
+                "name: X\non: workflow_dispatch\njobs:\n  a:\n"
+                "    runs-on: ubuntu-latest\n    steps:\n      - run: |\n"
+                "          gh issue create --title task --body '\n"
+                "          # <!-- spec-task: demo#1 -->\n"
+                "          '\n"
+            )
+            exe = _extract_workflow_executable_text(wf)
+            self.assertTrue(_executable_contains_marker(exe))
 
 
 if __name__ == "__main__":
