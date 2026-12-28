@@ -53,6 +53,25 @@ DELEGATIONS_PATH = ROOT / "delegations.yml"
 CANONICAL_HANDOFF_WORKFLOW_REL = ".github/workflows/spec-handoff.yml"
 
 GIT_ISOLATION = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+_STRIPPED_GIT_ENV_VARS = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_PREFIX",
+        "GIT_NAMESPACE",
+        "GIT_SUPER_PREFIX",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_NOSYSTEM",
+    }
+)
 KY_IDENTITY = ("KyPython", "179089861+KyPython@users.noreply.github.com")
 CODER_IDENTITY = ("antigravity", "antigravity@users.noreply.github.com")
 
@@ -62,6 +81,7 @@ DRIFTED_SHA = "1111111111111111111111111111111111111111"
 _SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_WORKFLOW_EVENT_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _WILDCARD_RE = re.compile(r"[*?]")
 _SPEC_TASK_MARKER_RE = re.compile(r"<!--\s*spec-task:\s*([^\s#]+)#([^\s]+)\s*-->")
 
@@ -69,6 +89,13 @@ _DUPLICATE_DISPATCHER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("CODEX_TRIGGER_PAT", re.compile(r"\bCODEX_TRIGGER_PAT\b")),
     ("codex_implement_trigger", re.compile(r"@" + r"codex\s+implement\b", re.IGNORECASE)),
     ("spec_task_marker", re.compile(r"<!--\s*spec-task:")),
+    (
+        "direct_spec_handoff_dispatch",
+        re.compile(
+            r"\bgh\s+workflow\s+run\b[^\n#]*\bspec-handoff\.ya?ml\b"
+            r"|/actions/workflows/spec-handoff\.ya?ml/dispatches\b"
+        ),
+    ),
 )
 
 _FORBIDDEN_GOVERNANCE_MERGE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -96,7 +123,11 @@ def _construct_strict_mapping(
     loader.flatten_mapping(node)
     mapping: dict[Any, Any] = {}
     for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
+        key = loader.construct_object(key_node, deep=True)
+        try:
+            hash(key)
+        except TypeError as exc:
+            raise ValueError(f"unhashable YAML mapping key: {key!r}") from exc
         if key in mapping:
             raise ValueError(f"duplicate YAML mapping key: {key!r}")
         mapping[key] = loader.construct_object(value_node, deep=deep)
@@ -243,8 +274,11 @@ def _parse_and_validate_delegations(text: str) -> dict[str, dict[str, Any]]:
     for rid, rec in recs.items():
         if not _is_clean_str(rid) or _WILDCARD_RE.search(rid):
             raise ValueError(f"invalid delegation record id: {rid!r}")
-        if not isinstance(rec, dict) or set(rec.keys()) != set(_DELEGATION_REQUIRED_FIELDS):
-            raise ValueError(f"delegation record {rid!r} must match exact SAD-2 fields")
+        if not isinstance(rec, dict) or any(not _is_clean_str(k) for k in rec):
+            raise ValueError(f"delegation record {rid!r} must be a mapping with clean string keys")
+        missing = [f for f in _DELEGATION_REQUIRED_FIELDS if f not in rec]
+        if missing:
+            raise ValueError(f"delegation record {rid!r} is missing {', '.join(missing)}")
         ident = rec["identity"]
         if not _is_clean_str(ident) or re.search(r"[*?\[\]]", ident.replace("[bot]", "")):
             raise ValueError(f"delegation record {rid!r} has invalid identity: {ident!r}")
@@ -342,6 +376,50 @@ def _has_symlink_ancestor(repo_root: Path, target: Path) -> bool:
     return not resolved_target.is_relative_to(resolved_root)
 
 
+def _is_valid_workflow_trigger(trigger: Any) -> bool:
+    """Validate GitHub Actions `on` trigger definitions (string, list, or mapping)."""
+    if _is_clean_str(trigger):
+        return bool(_WORKFLOW_EVENT_RE.fullmatch(trigger))
+    if isinstance(trigger, list):
+        return bool(trigger) and all(
+            _is_clean_str(ev) and bool(_WORKFLOW_EVENT_RE.fullmatch(ev)) for ev in trigger
+        )
+    if isinstance(trigger, dict):
+        return bool(trigger) and all(
+            _is_clean_str(ev)
+            and bool(_WORKFLOW_EVENT_RE.fullmatch(ev))
+            and (cfg is None or isinstance(cfg, dict))
+            for ev, cfg in trigger.items()
+        )
+    return False
+
+
+def _is_valid_runs_on(runs_on: Any) -> bool:
+    """Validate GitHub Actions `runs-on` forms (string, non-empty string list, or group/labels map)."""
+    if _is_clean_str(runs_on):
+        return True
+    if isinstance(runs_on, list):
+        return bool(runs_on) and all(_is_clean_str(item) for item in runs_on)
+    if isinstance(runs_on, dict):
+        if not runs_on or not set(runs_on.keys()).issubset({"group", "labels"}):
+            return False
+        if "group" in runs_on and not _is_clean_str(runs_on["group"]):
+            return False
+        if "labels" in runs_on:
+            labels = runs_on["labels"]
+            if not (
+                _is_clean_str(labels)
+                or (
+                    isinstance(labels, list)
+                    and bool(labels)
+                    and all(_is_clean_str(item) for item in labels)
+                )
+            ):
+                return False
+        return True
+    return False
+
+
 def _classify_handoff_workflow(path: Path) -> str | None:
     """Validate canonical spec-handoff.yml structure.
 
@@ -367,11 +445,11 @@ def _classify_handoff_workflow(path: Path) -> str | None:
     if not isinstance(doc, dict):
         return "INVALID_HANDOFF_WORKFLOW"
 
-    # YAML 1.1 parses bare `on:` as boolean True unless quoted.
-    trigger = doc.get("on", doc.get(True))
-    if trigger is None or (isinstance(trigger, (str, list, dict)) and not trigger):
+    # YAML 1.1 parses bare `on:` as boolean True unless quoted; reject dual keys or invalid events.
+    if "on" in doc and True in doc:
         return "INVALID_HANDOFF_WORKFLOW"
-    if not isinstance(trigger, (str, list, dict)):
+    trigger = doc.get("on", doc.get(True))
+    if not _is_valid_workflow_trigger(trigger):
         return "INVALID_HANDOFF_WORKFLOW"
 
     jobs = doc.get("jobs")
@@ -387,7 +465,7 @@ def _classify_handoff_workflow(path: Path) -> str | None:
             continue
         runs_on = job_def.get("runs-on")
         steps = job_def.get("steps")
-        if not (_is_clean_str(runs_on) or (isinstance(runs_on, list) and runs_on)):
+        if not _is_valid_runs_on(runs_on):
             return "INVALID_HANDOFF_WORKFLOW"
         if not isinstance(steps, list) or not steps:
             return "INVALID_HANDOFF_WORKFLOW"
@@ -428,7 +506,10 @@ def _scan_workflows_for_duplicates(repo_root: Path) -> tuple[list[str], list[str
             continue
         if path.name == "spec-handoff.yml":
             continue
-        if any(pattern.search(text) for _, pattern in _DUPLICATE_DISPATCHER_PATTERNS):
+        non_comment_text = "\n".join(
+            line for line in text.splitlines() if not line.lstrip().startswith("#")
+        )
+        if any(pattern.search(non_comment_text) for _, pattern in _DUPLICATE_DISPATCHER_PATTERNS):
             duplicates.append(rel)
     return (duplicates, unreadable)
 
@@ -670,20 +751,42 @@ def evaluate_handoff_boundary(
     )
 
 
-def _sh(cwd: Path, *args: str, env: dict[str, str] | None = None) -> str:
-    merged_env = {**(os.environ if env is None else env), **GIT_ISOLATION}
+def _isolated_git_env(
+    base_env: Mapping[str, str] | None = None, **overrides: str
+) -> dict[str, str]:
+    """Build a sanitized subprocess environment stripped of inherited Git repo selectors."""
+    source = os.environ if base_env is None else base_env
+    cleaned = {
+        k: v
+        for k, v in source.items()
+        if k not in _STRIPPED_GIT_ENV_VARS
+        and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    }
+    cleaned.update(GIT_ISOLATION)
+    cleaned.update(overrides)
+    return cleaned
+
+
+def _sh(cwd: Path, *args: str, env: Mapping[str, str] | None = None) -> str:
+    merged_env = _isolated_git_env(env)
     proc = subprocess.run(
         args, cwd=cwd, check=True, capture_output=True, text=True, env=merged_env, timeout=30
     )
     return proc.stdout.strip()
 
 
-def _snapshot_tree(root: Path) -> dict[str, bytes]:
-    return {
-        p.relative_to(root).as_posix(): p.read_bytes()
-        for p in sorted(root.rglob("*"))
-        if p.is_file() and not p.is_symlink()
-    }
+def _snapshot_tree(root: Path) -> dict[str, tuple[Any, ...]]:
+    entries: dict[str, tuple[Any, ...]] = {}
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root).as_posix()
+        mode = p.lstat().st_mode
+        if p.is_symlink():
+            entries[rel] = ("symlink", os.readlink(p), mode)
+        elif p.is_dir():
+            entries[rel] = ("dir", mode)
+        else:
+            entries[rel] = ("file", p.read_bytes(), mode)
+    return entries
 
 
 class TestEdrHandoffBoundary(unittest.TestCase):
@@ -773,6 +876,36 @@ class TestEdrHandoffBoundary(unittest.TestCase):
             "Block-scalar extractor must preserve commands after quoted `#`",
         )
 
+        # Negative/positive controls for direct `gh workflow run spec-handoff.yml` dispatch detection.
+        direct_dispatch_wf = (
+            "name: DirectDispatch\n"
+            "on: workflow_dispatch\n"
+            "jobs:\n"
+            "  kick:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: gh workflow run spec-handoff.yml --ref main\n"
+        )
+        direct_dispatch_exec = _extract_workflow_executable_text(direct_dispatch_wf)
+        self.assertTrue(
+            any(pat.search(direct_dispatch_exec) for _, pat in _DUPLICATE_DISPATCHER_PATTERNS),
+            "Direct `gh workflow run spec-handoff.yml` must be flagged as handoff dispatch",
+        )
+        benign_prose_wf = (
+            "name: BenignDocsCheck\n"
+            "on: workflow_dispatch\n"
+            "jobs:\n"
+            "  docs:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            '      - run: echo "Verified spec-handoff.yml remains absent on main"\n'
+        )
+        benign_prose_exec = _extract_workflow_executable_text(benign_prose_wf)
+        self.assertFalse(
+            any(pat.search(benign_prose_exec) for _, pat in _DUPLICATE_DISPATCHER_PATTERNS),
+            "Non-dispatch prose mentioning spec-handoff.yml must not be flagged",
+        )
+
         # 2. Verify live roles.yml keeps approver strictly KyPython and rejects duplicate/flow keys.
         roles_text = ROLES_PATH.read_text(encoding="utf-8")
         self.assertEqual(_parse_role_identities(roles_text, "approver"), ["KyPython"])
@@ -815,9 +948,7 @@ class TestEdrHandoffBoundary(unittest.TestCase):
                 json.dumps({"name": "edr-demo", "scripts": {"test": "true"}}, indent=2),
                 encoding="utf-8",
             )
-            env_ky = dict(
-                os.environ,
-                **GIT_ISOLATION,
+            env_ky = _isolated_git_env(
                 GIT_AUTHOR_NAME=KY_IDENTITY[0],
                 GIT_AUTHOR_EMAIL=KY_IDENTITY[1],
                 GIT_COMMITTER_NAME=KY_IDENTITY[0],
@@ -843,9 +974,7 @@ class TestEdrHandoffBoundary(unittest.TestCase):
             spec_head = _sh(repo, "git", "rev-parse", "HEAD")
 
             summary_file = repo / ".summary"
-            policy_env = dict(
-                os.environ,
-                **GIT_ISOLATION,
+            policy_env = _isolated_git_env(
                 EVENT_NAME="pull_request",
                 PR_TITLE="docs(spec): add EDR spec (#225)",
                 PR_BODY="Relates to #225",
@@ -884,9 +1013,7 @@ class TestEdrHandoffBoundary(unittest.TestCase):
             _sh(repo, "git", "checkout", "-q", "-b", "feat/edr-premature", "main")
             (repo / "tests").mkdir(parents=True, exist_ok=True)
             (repo / "tests" / "test_premature.py").write_text("# EDR-08.1\n", encoding="utf-8")
-            env_coder = dict(
-                os.environ,
-                **GIT_ISOLATION,
+            env_coder = _isolated_git_env(
                 GIT_AUTHOR_NAME=CODER_IDENTITY[0],
                 GIT_AUTHOR_EMAIL=CODER_IDENTITY[1],
                 GIT_COMMITTER_NAME=CODER_IDENTITY[0],
@@ -896,7 +1023,7 @@ class TestEdrHandoffBoundary(unittest.TestCase):
             _sh(repo, "git", "commit", "-q", "-m", "feat: premature code", env=env_coder)
             code_head = _sh(repo, "git", "rev-parse", "HEAD")
 
-            code_policy_env = dict(
+            code_policy_env = _isolated_git_env(
                 policy_env,
                 PR_TITLE="feat(edr): premature implementation (#225)",
                 PR_BODY="Relates to #225\n\nSpec: specs/engineering-decision-retention",
@@ -938,7 +1065,7 @@ class TestEdrHandoffBoundary(unittest.TestCase):
             _sh(repo, "git", "add", "-A", env=env_coder)
             _sh(repo, "git", "commit", "-q", "-m", "feat: post-merge code", env=env_coder)
             post_merge_head = _sh(repo, "git", "rev-parse", "HEAD")
-            post_merge_env = dict(
+            post_merge_env = _isolated_git_env(
                 code_policy_env,
                 PR_BASE_SHA=merged_main_sha,
                 PR_HEAD_SHA=post_merge_head,
@@ -1045,10 +1172,41 @@ class TestEdrHandoffBoundary(unittest.TestCase):
         )
         self.assertIsInstance(parsed_delegations, dict)
 
+        # Positive control: valid nonempty delegation record with optional `note` key (SAD design parity).
+        valid_deleg_with_note = (
+            "version: 1\n"
+            "delegations:\n"
+            "  edr-225-temp:\n"
+            "    identity: Gemini Agent\n"
+            "    repository: KyPython/ai-governance\n"
+            "    issue: 225\n"
+            "    spec_folders:\n"
+            "      - specs/engineering-decision-retention\n"
+            "    issued: 2026-12-21T00:00:00Z\n"
+            "    expires: 2026-12-28T00:00:00Z\n"
+            "    revoked: false\n"
+            '    note: "Owner-approved temporary delegation for #225"\n'
+        )
+        parsed_with_note = _parse_and_validate_delegations(valid_deleg_with_note)
+        self.assertIn("edr-225-temp", parsed_with_note)
+        self.assertEqual(
+            parsed_with_note["edr-225-temp"]["note"],
+            "Owner-approved temporary delegation for #225",
+        )
+
         for bad_deleg_case, bad_deleg_doc in (
             ("unclosed_flow_seq", "version: 1\ndelegations: [\n"),
             ("wrong_version", "version: 2\ndelegations: {}\n"),
             ("duplicate_delegations_key", "version: 1\ndelegations: {}\ndelegations: {}\n"),
+            (
+                "missing_required_expires",
+                (
+                    "version: 1\ndelegations:\n  d1:\n    identity: Gemini Agent\n"
+                    "    repository: KyPython/ai-governance\n"
+                    "    issue: 225\n    spec_folders:\n      - specs/edr\n"
+                    "    issued: 2026-12-21T00:00:00Z\n    revoked: false\n"
+                ),
+            ),
             (
                 "wildcard_identity_record",
                 (
@@ -1263,6 +1421,9 @@ class TestEdrHandoffBoundary(unittest.TestCase):
             ("comment_only_workflow", "comment_only", "MISSING_HANDOFF_WORKFLOW"),
             ("document_marker_only_workflow", "doc_only", "INVALID_HANDOFF_WORKFLOW"),
             ("malformed_yaml_workflow", "malformed_yaml", "INVALID_HANDOFF_WORKFLOW"),
+            ("unhashable_yaml_key_workflow", "unhashable_key", "INVALID_HANDOFF_WORKFLOW"),
+            ("invalid_trigger_false_list_workflow", "invalid_on_false", "INVALID_HANDOFF_WORKFLOW"),
+            ("invalid_runs_on_false_list_workflow", "invalid_runs_on_false", "INVALID_HANDOFF_WORKFLOW"),
             ("missing_jobs_section_workflow", "no_jobs", "INVALID_HANDOFF_WORKFLOW"),
             ("symlink_workflow_file", "symlink_file", "UNREADABLE_WORKFLOW_FILE"),
             ("symlink_workflows_dir", "symlink_dir", "UNREADABLE_WORKFLOW_FILE"),
@@ -1291,6 +1452,33 @@ class TestEdrHandoffBoundary(unittest.TestCase):
                         (wf_dir / "spec-handoff.yml").write_text("---\n", encoding="utf-8")
                     elif setup_kind == "malformed_yaml":
                         (wf_dir / "spec-handoff.yml").write_text("jobs: [\n", encoding="utf-8")
+                    elif setup_kind == "unhashable_key":
+                        (wf_dir / "spec-handoff.yml").write_text(
+                            "? [a, b]\n: value\n", encoding="utf-8"
+                        )
+                    elif setup_kind == "invalid_on_false":
+                        (wf_dir / "spec-handoff.yml").write_text(
+                            "name: BadTrigger\n"
+                            "on: [false]\n"
+                            "jobs:\n"
+                            "  handoff:\n"
+                            "    runs-on: ubuntu-latest\n"
+                            "    steps:\n"
+                            "      - run: echo ok\n",
+                            encoding="utf-8",
+                        )
+                    elif setup_kind == "invalid_runs_on_false":
+                        (wf_dir / "spec-handoff.yml").write_text(
+                            "name: BadRunsOn\n"
+                            "on:\n"
+                            "  workflow_dispatch:\n"
+                            "jobs:\n"
+                            "  handoff:\n"
+                            "    runs-on: [false]\n"
+                            "    steps:\n"
+                            "      - run: echo ok\n",
+                            encoding="utf-8",
+                        )
                     elif setup_kind == "no_jobs":
                         (wf_dir / "spec-handoff.yml").write_text(
                             "name: No Jobs\non:\n  workflow_dispatch:\n", encoding="utf-8"
@@ -1314,11 +1502,39 @@ class TestEdrHandoffBoundary(unittest.TestCase):
                 self.assertFalse(blocked.substitute_dispatcher_created)
                 self.assertEqual(blocked.spend_usd, 0)
 
-        # 3. Duplicate/substitute dispatcher workflows (.yml and .YAML; all 3 trigger signatures).
+        # Positive control: valid runner-group mapping (`runs-on: {group: handoff-runners}`) is accepted.
+        group_repo = self._make_operational_temp_repo()
+        (group_repo / CANONICAL_HANDOFF_WORKFLOW_REL).write_text(
+            "name: Spec Merge Handoff\n"
+            "on:\n"
+            "  workflow_dispatch:\n"
+            "jobs:\n"
+            "  handoff:\n"
+            "    runs-on:\n"
+            "      group: handoff-runners\n"
+            "      labels:\n"
+            "        - ubuntu-latest\n"
+            "    steps:\n"
+            "      - name: Placeholder step\n"
+            "        run: echo handoff-ready\n",
+            encoding="utf-8",
+        )
+        group_res = evaluate_handoff_boundary(**self._valid_handoff_kwargs(group_repo))
+        self.assertTrue(group_res.eligible, f"Expected runner-group runs-on to pass: {group_res}")
+        self.assertEqual(group_res.status, "ELIGIBLE_SINGLE_TASK")
+
+        # 3. Duplicate/substitute dispatcher workflows (.yml and .YAML; all 4 trigger signatures).
         for dup_name, dup_body in (
             ("substitute-pat.yml", "name: Sub\nenv:\n  TOKEN: ${{ secrets.CODEX_TRIGGER_PAT }}\n"),
             ("substitute-trigger.YAML", "name: Sub\nrun: echo '@" + "codex implement task'\n"),
             ("substitute-marker.yaml", "name: Sub\nrun: echo '<!-- spec-task: demo#1 -->'\n"),
+            (
+                "substitute-direct-dispatch.yml",
+                (
+                    "name: Sub\njobs:\n  kick:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n      - run: gh workflow run spec-handoff.yml\n"
+                ),
+            ),
         ):
             with self.subTest(duplicate_workflow=dup_name):
                 dup_repo = self._make_operational_temp_repo()
@@ -1335,6 +1551,23 @@ class TestEdrHandoffBoundary(unittest.TestCase):
                 self.assertFalse(dup_res.dispatched)
                 self.assertEqual(dup_res.tasks_created, 0)
                 self.assertEqual(dup_res.spend_usd, 0)
+
+        # Benign workflow mentioning spec-handoff.yml in prose/comments must not trigger DUPLICATE_HANDOFF_WORKFLOW.
+        benign_dup_repo = self._make_operational_temp_repo()
+        (benign_dup_repo / ".github" / "workflows" / "docs-audit.yml").write_text(
+            "# Note: gh workflow run spec-handoff.yml is forbidden outside canonical workflow\n"
+            "name: DocsAudit\n"
+            "on: workflow_dispatch\n"
+            "jobs:\n"
+            "  audit:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            '      - run: echo "Checked spec-handoff.yml reference in docs"\n',
+            encoding="utf-8",
+        )
+        benign_dup_res = evaluate_handoff_boundary(**self._valid_handoff_kwargs(benign_dup_repo))
+        self.assertTrue(benign_dup_res.eligible)
+        self.assertEqual(benign_dup_res.duplicate_workflows, ())
 
         # 4. Paused or unavailable route and unauthorized spend (including bool/negative/float).
         op_repo = self._make_operational_temp_repo()
@@ -1418,6 +1651,93 @@ class TestEdrHandoffBoundary(unittest.TestCase):
                 ["negative_unmerged", "negative_same_actor", "negative_missing_wf"],
             )
             self.assertEqual(_run_suite(_always_hold), ["positive_eligible"])
+
+    def test_EDR_08_1_10_1_git_selector_isolation_and_snapshot_completeness(self) -> None:
+        """EDR-08.1 / EDR-10.1: Subprocess Git selectors are stripped and tree snapshots cover dirs/symlinks/modes."""
+        # 1. Inherited GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE must never redirect temp-repo operations
+        #    onto an external checkout.
+        with (
+            tempfile.TemporaryDirectory() as canary_tmp,
+            tempfile.TemporaryDirectory() as work_tmp,
+        ):
+            canary = Path(canary_tmp)
+            work = Path(work_tmp)
+            _sh(canary, "git", "init", "-q", "-b", "main")
+            (canary / "canary.txt").write_text("untouched\n", encoding="utf-8")
+            canary_env = _isolated_git_env(
+                GIT_AUTHOR_NAME=KY_IDENTITY[0],
+                GIT_AUTHOR_EMAIL=KY_IDENTITY[1],
+                GIT_COMMITTER_NAME=KY_IDENTITY[0],
+                GIT_COMMITTER_EMAIL=KY_IDENTITY[1],
+            )
+            _sh(canary, "git", "add", "canary.txt", env=canary_env)
+            _sh(canary, "git", "commit", "-q", "-m", "canary-init", env=canary_env)
+            canary_head_before = _sh(canary, "git", "rev-parse", "HEAD")
+
+            poisoned_selectors = {
+                "GIT_DIR": str(canary / ".git"),
+                "GIT_WORK_TREE": str(canary),
+                "GIT_INDEX_FILE": str(canary / ".git" / "index"),
+            }
+            saved = {k: os.environ.get(k) for k in poisoned_selectors}
+            try:
+                os.environ.update(poisoned_selectors)
+                _sh(work, "git", "init", "-q", "-b", "main")
+                (work / "work.txt").write_text("isolated\n", encoding="utf-8")
+                _sh(work, "git", "add", "-A")
+                _sh(
+                    work,
+                    "git",
+                    "-c",
+                    f"user.name={CODER_IDENTITY[0]}",
+                    "-c",
+                    f"user.email={CODER_IDENTITY[1]}",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "work-init",
+                )
+            finally:
+                for k, old_v in saved.items():
+                    if old_v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = old_v
+
+            canary_head_after = _sh(canary, "git", "rev-parse", "HEAD")
+            canary_status = _sh(canary, "git", "status", "--porcelain")
+            self.assertEqual(canary_head_before, canary_head_after)
+            self.assertEqual(canary_status, "")
+            self.assertFalse((canary / "work.txt").exists())
+
+        # 2. _snapshot_tree must detect empty directories, symlinks/retargeting, and file mode changes.
+        with tempfile.TemporaryDirectory() as snap_tmp:
+            root = Path(snap_tmp)
+            sample = root / "file.txt"
+            sample.write_text("hello\n", encoding="utf-8")
+            sample.chmod(0o644)
+
+            base_snap = _snapshot_tree(root)
+
+            sample.chmod(0o755)
+            mode_snap = _snapshot_tree(root)
+            self.assertNotEqual(base_snap, mode_snap, "chmod must change _snapshot_tree")
+
+            (root / "empty_dir").mkdir()
+            dir_snap = _snapshot_tree(root)
+            self.assertNotEqual(mode_snap, dir_snap, "empty dir must change _snapshot_tree")
+
+            link = root / "link.txt"
+            link.symlink_to("file.txt")
+            link_snap = _snapshot_tree(root)
+            self.assertNotEqual(dir_snap, link_snap, "new symlink must change _snapshot_tree")
+
+            link.unlink()
+            link.symlink_to("dangling-target.txt")
+            retargeted_snap = _snapshot_tree(root)
+            self.assertNotEqual(
+                link_snap, retargeted_snap, "retargeted/dangling symlink must change _snapshot_tree"
+            )
 
 
 if __name__ == "__main__":
