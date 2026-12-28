@@ -290,6 +290,9 @@ function detectEmptyRenderedApp(obj) {
     return "Rendered application reported empty DOM/application sentinel";
   }
   for (const numericKey of ["domNodeCount", "renderedTextLength", "bodyTextLength"]) {
+    if (numericKey === "renderedTextLength" && obj.renderedTextLength === 0 && obj.hasVisibleNonText === true) {
+      continue;
+    }
     if (Object.hasOwn(obj, numericKey) && typeof obj[numericKey] === "number" && obj[numericKey] <= 0) {
       return `Rendered application reported empty ${numericKey}=${obj[numericKey]}`;
     }

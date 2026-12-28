@@ -598,6 +598,16 @@ describe("A11Y-10.3 / A11Y-10.4 / A11Y-2.1 / A11Y-2.2 / A11Y-2.3: per-URL custod
         url: { declaredUrl: "http://localhost:4173/", renderedTextLength: 0 },
         expectedCode: VERIFY_ERROR_CODES.E_EMPTY_RENDERED_APP,
       },
+      {
+        name: "a string cannot establish visible non-text content",
+        url: { declaredUrl: "http://localhost:4173/", renderedTextLength: 0, extraRecordFields: { hasVisibleNonText: "true" } },
+        expectedCode: VERIFY_ERROR_CODES.E_EMPTY_RENDERED_APP,
+      },
+      {
+        name: "visible non-text content cannot override an explicit empty-app sentinel",
+        url: { declaredUrl: "http://localhost:4173/", renderedTextLength: 0, emptyRenderedApp: true, extraRecordFields: { hasVisibleNonText: true } },
+        expectedCode: VERIFY_ERROR_CODES.E_EMPTY_RENDERED_APP,
+      },
       ...[undefined, null, "24", -1, 1.5, Number.MAX_SAFE_INTEGER + 1].map((renderedTextLength) => ({
         name: `missing or invalid rendered text length ${String(renderedTextLength)}`,
         url: { declaredUrl: "http://localhost:4173/", extraRecordFields: { renderedTextLength } },

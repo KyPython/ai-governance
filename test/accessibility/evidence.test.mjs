@@ -694,6 +694,28 @@ test("A11Y-2.4: use the single-attempt Lighthouse runner even when a second atte
   assert.equal(attempts, 1);
 });
 
+test("A11Y-10.1: keep Lighthouse runtime diagnostics for this URL without accepting a failed run", async () => {
+  const url = "http://127.0.0.1:45123/empty";
+  const runtimeError = { code: "NO_FCP", message: "The page did not paint" };
+  const report = JSON.stringify({ requestedUrl: url, runtimeError, categories: {} });
+  const retained = [];
+  for (const stdout of [
+    report,
+    JSON.stringify({ requestedUrl: "http://127.0.0.1:45124/wrong", runtimeError }),
+    JSON.stringify({ requestedUrl: url, categories: { accessibility: { score: 1 } } }),
+    "not a report",
+    "null",
+  ]) {
+    const failure = Object.assign(new Error("Lighthouse failed with exit code 1"), { stdout });
+    const runner = { async run() { throw failure; } };
+    await assert.rejects(
+      runLighthouseOnce(runner, { url, numberOfRuns: 1 }, (raw) => retained.push(raw)),
+      (error) => error === failure,
+    );
+  }
+  assert.deepEqual(retained, [report]);
+});
+
 test("A11Y-10.1 / A11Y-10.4 / A11Y-2.2 / A11Y-2.4: runCapture scans EVERY url in urls[] with both axe (<4.14.0 2.5.3 rule) and Lighthouse, preserves post-redirect actualUrl, and distinguishes violations from tool errors", async (t) => {
   const root = makeTempDir(t);
   const workspaceDir = path.join(root, "workspace");
@@ -848,7 +870,9 @@ test("A11Y-10.3: capture and evaluation distinguish a rendered page from an empt
   const port = 45126;
   const transport = createInMemoryHttpTransport((_req, res) => res.end("<div id='root'></div>"), "127.0.0.1", port);
   t.after(() => transport.close());
-  const urls = ["http://localhost:4173/mounted", "http://localhost:4173/empty"];
+  const urls = ["text-button", "empty", "icon-button", "image", "hidden"].map(
+    (route) => `http://localhost:4173/${route}`,
+  );
   const evidenceRoot = path.join(root, "evidence");
   const commitSha = "6".repeat(40);
   const visits = [];
@@ -875,12 +899,19 @@ test("A11Y-10.3: capture and evaluation distinguish a rendered page from an empt
           async getCurrentUrl() { return page; },
           async findElement(locator) {
             assert.deepEqual(locator, { css: "body" });
-            return { getText: async () => page.endsWith("/empty") ? " \n " : " Hello world " };
+            return { getText: async () => page.endsWith("/text-button") ? " Hello world " : " \n " };
+          },
+          async findElements({ css }) {
+            assert.match(css, /\bbutton\b/);
+            assert.match(css, /\bimg\b/);
+            assert.doesNotMatch(css, /\b(?:div|body|main)\s*(?:,|$)/);
+            if (page.endsWith("/empty")) return [];
+            return [{ isDisplayed: async () => false }, { isDisplayed: async () => !page.endsWith("/hidden") }];
           },
         };
-        const { report, renderedTextLength } = await runAxeOnce(driver, args.url, async () => ({ url: page, violations: [] }));
+        const { report, ...measurement } = await runAxeOnce(driver, args.url, async () => ({ url: page, violations: [] }));
         fs.writeFileSync(path.join(args.dir, args.save), JSON.stringify([report]));
-        return { exitCode: 0, renderedTextLength };
+        return { exitCode: 0, ...measurement };
       },
       runLighthouse: async ({ args, cwd }) => {
         const dir = path.join(cwd, ".lighthouseci");
@@ -894,7 +925,7 @@ test("A11Y-10.3: capture and evaluation distinguish a rendered page from an empt
   });
   assert.equal(result.ok, true, JSON.stringify(result.manifest.stageErrors));
   assert.deepEqual(visits, result.manifest.records.map((row) => row.actualUrl));
-  assert.deepEqual(result.manifest.records.map((row) => row.renderedTextLength), [11, 0]);
+  assert.deepEqual(result.manifest.records.map((row) => row.renderedTextLength), [11, 0, 0, 0, 0]);
   assert.doesNotMatch(JSON.stringify(result.manifest), /Hello world/);
   const verdict = await evaluateEvidence({
     evidenceDir: evidenceRoot, uploadSucceeded: true, artifactId: "90012",
@@ -903,7 +934,8 @@ test("A11Y-10.3: capture and evaluation distinguish a rendered page from an empt
   });
   assert.equal(verdict.passed, false);
   assert.equal(verdict.failureCode, VERIFY_ERROR_CODES.E_EMPTY_RENDERED_APP);
-  assert.deepEqual(verdict.urlResults.map((row) => row.passed), [true, false]);
+  assert.deepEqual(verdict.urlResults.map((row) => row.passed), [true, false, true, true, false]);
+  assert.deepEqual(result.manifest.records.map((row) => row.hasVisibleNonText), [false, false, true, true, false]);
 });
 
 test("A11Y-1.5: reject scanner navigation drift and missing final URLs in every report", async (t) => {

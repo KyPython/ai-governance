@@ -19,7 +19,8 @@ import {
   waitForReadiness,
   withPreviewNetwork,
 } from "../../scripts/accessibility/capture.js";
-import { sha256Bytes, sha256File } from "../../scripts/accessibility/evidence.js";
+import { formatEvidenceGithubOutputs, sha256Bytes, sha256File } from "../../scripts/accessibility/evidence.js";
+import { evaluateEvidence } from "../../scripts/accessibility/evaluator.js";
 
 function makeTempDir(t, prefix = "a11y-isolation-") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -617,11 +618,31 @@ test("A11Y-1.5 / A11Y-1.7 / A11Y-1.8: tampered driver binary aborts BEFORE conta
   assert.notEqual(manifestIdx, -1);
   assert.equal(rmIdx < digestIdx && digestIdx < manifestIdx, true, `unexpected timeline: ${timeline.join(" -> ")}`);
 
-  await t.test("unconfirmed removal leaves only diagnostics in the upload directory", async () => {
+  function checkFailureOutputs(result, expectedRun) {
+    assert.equal(result.ok, false);
+    assert.equal(result.manifest.status, "failed");
+    assert.equal(result.manifest.toolError, true);
+    assert.equal(result.manifestSha256, sha256File(result.manifestPath));
+    const outputs = formatEvidenceGithubOutputs({
+      manifestSha256: result.manifestSha256,
+      uploadMetadata: result.uploadMetadata,
+      status: result.manifest.status,
+      stageErrorsCount: result.manifest.stageErrors.length,
+    });
+    assert.match(outputs, /^capture-status=failed$/m);
+    assert.match(outputs, new RegExp(`^manifest-sha256=${result.manifestSha256}$`, "m"));
+    assert.match(outputs, new RegExp(`^artifact-name=a11y-evidence-${expectedRun}-1$`, "m"));
+    assert.match(outputs, /^stage-errors-count=[1-9]\d*$/m);
+    const files = fs.readdirSync(result.evidenceRoot, { recursive: true, withFileTypes: true })
+      .filter((file) => file.isFile()).map((file) => file.name).sort();
+    assert.deepEqual(files, ["manifest.json", "stage-errors.log"]);
+  }
+
+  await t.test("unconfirmed removal emits failed metadata for every scan and withholds both raw reports", async () => {
     const evidenceRoot = path.join(root, "removal-failed");
     const events = [];
     let scansFinished = false;
-    await assert.rejects(runCapture({
+    const result = await runCapture({
       ...cleanOptions,
       evidenceRoot,
       runId: "60004",
@@ -633,16 +654,31 @@ test("A11Y-1.5 / A11Y-1.7 / A11Y-1.8: tampered driver binary aborts BEFORE conta
           throw new Error("Docker did not confirm removal");
         },
       },
-    }), { code: "ERR_UNCONFIRMED_TEARDOWN" });
+    });
     assert.equal(scansFinished, true);
-    assert.ok(!events.includes("digest.finalizing") && !events.includes("manifest.written"));
-    assert.deepEqual(fs.readdirSync(evidenceRoot), ["stage-errors.log"]);
+    assert.ok(!events.includes("digest.finalizing") && events.includes("manifest.written"));
+    checkFailureOutputs(result, "60004");
+    assert.equal(result.manifest.records.length, 1);
+    const [record] = result.manifest.records;
+    assert.equal(record.toolError, true);
+    assert.match(record.toolErrorReason, /teardown/i);
+    assert.equal(record.rawAxeReportPath, null);
+    assert.equal(record.rawAxeReportSha256, null);
+    assert.equal(record.rawLighthouseReportPath, null);
+    assert.equal(record.rawLighthouseReportSha256, null);
+    const verdict = await evaluateEvidence({
+      evidenceDir: evidenceRoot, expectedManifestSha256: result.manifestSha256,
+      uploadSucceeded: true, artifactId: "91004", expectedRunId: "60004",
+      expectedAttempt: 1, expectedHeadSha: cleanOptions.commitSha, expectedUrls: cleanOptions.config.urls,
+    });
+    assert.equal(verdict.passed, false);
+    assert.deepEqual(verdict.urlResults.map((row) => row.passed), [false]);
     assert.match(fs.readFileSync(path.join(evidenceRoot, "stage-errors.log"), "utf8"), /cleanup.*did not confirm removal/);
   });
 
-  await t.test("ambiguous launch failure cannot produce an evidence manifest", async () => {
+  await t.test("ambiguous launch failure emits a failed diagnostic manifest without reports", async () => {
     const evidenceRoot = path.join(root, "launch-failed");
-    await assert.rejects(runCapture({
+    const result = await runCapture({
       ...cleanOptions,
       evidenceRoot,
       runId: "60005",
@@ -650,8 +686,9 @@ test("A11Y-1.5 / A11Y-1.7 / A11Y-1.8: tampered driver binary aborts BEFORE conta
         ...cleanOptions.containerRunner,
         async start() { throw new Error("Docker lost connection during launch"); },
       },
-    }), { code: "ERR_UNCONFIRMED_TEARDOWN" });
-    assert.deepEqual(fs.readdirSync(evidenceRoot), ["stage-errors.log"]);
+    });
+    checkFailureOutputs(result, "60005");
+    assert.deepEqual(result.manifest.records, []);
     assert.match(fs.readFileSync(path.join(evidenceRoot, "stage-errors.log"), "utf8"), /lost connection/);
   });
 

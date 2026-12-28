@@ -2120,6 +2120,7 @@ export function normalizeDeterministicVerdictInput(input, options = {}) {
         readinessCondition: rec.readinessCondition ?? null,
         readinessPollOutcome: rec.readinessPollOutcome ?? null,
         renderedTextLength: rec.renderedTextLength ?? null,
+        hasVisibleNonText: rec.hasVisibleNonText === true,
         axeExitCode: rec.axeExitCode ?? null,
         lighthouseExitCode: rec.lighthouseExitCode ?? null,
         axeCliVersion: rec.axeCliVersion ?? null,
@@ -2516,8 +2517,9 @@ function createDefaultContainerRunner() {
 }
 
 /**
- * Measure the page in the same browser navigation that axe inspects. WebDriver
- * returns visible text, excluding hidden scripts and styles. Retain only its length.
+ * Measure the page in the same navigation that axe inspects. A visible
+ * icon button or image can be meaningful without any visible text. Ignore
+ * generic layout nodes and retain no text, labels or element markup.
  */
 export async function runAxeOnce(driver, url, analyze) {
   await driver.get(url);
@@ -2526,8 +2528,20 @@ export async function runAxeOnce(driver, url, analyze) {
   checkScannerUrl(report.url, url, "axe");
   const body = await driver.findElement({ css: "body" });
   const renderedTextLength = (await body.getText()).trim().length;
+  let hasVisibleNonText = false;
+  if (renderedTextLength === 0) {
+    const elements = await driver.findElements({
+      css: "body :is(button, input:not([type=hidden]), select, textarea, a[href], img, svg[role=img], video, audio[controls], canvas, [role=button], [role=img])",
+    });
+    for (const element of elements) {
+      if (await element.isDisplayed()) {
+        hasVisibleNonText = true;
+        break;
+      }
+    }
+  }
   checkScannerUrl(await driver.getCurrentUrl(), url, "axe");
-  return { report, renderedTextLength };
+  return { report, renderedTextLength, hasVisibleNonText };
 }
 
 function readRenderedTextLength(result) {
@@ -2542,9 +2556,26 @@ function readRenderedTextLength(result) {
  * LHCI 0.18.0's collect command calls runUntilSuccess even for numberOfRuns=1.
  * Use its single-attempt API so the first browser failure reaches the verdict.
  */
-export async function runLighthouseOnce(runner, { url, settings, chromePath, numberOfRuns }) {
+export async function runLighthouseOnce(runner, { url, settings, chromePath, numberOfRuns }, retainFailureReport) {
   if (numberOfRuns !== 1) throw new CaptureError("Expected one Lighthouse run", "ERR_RETRY_FORBIDDEN");
-  return runner.run(url, { settings, chromePath });
+  try {
+    return await runner.run(url, { settings, chromePath });
+  } catch (err) {
+    // LHCI can attach the original runtime-error report to a rejected run.
+    // Keep that exact report in scratch, preserving the nonzero exit status.
+    if (retainFailureReport && typeof err?.stdout === "string") {
+      let report;
+      try {
+        report = JSON.parse(err.stdout);
+      } catch {
+        throw err;
+      }
+      if (report?.requestedUrl === url && typeof report.runtimeError?.code === "string") {
+        retainFailureReport(err.stdout);
+      }
+    }
+    throw err;
+  }
 }
 
 /**
@@ -2607,17 +2638,20 @@ async function runPinnedScanner(kind, args) {
       const axe = new AxeBuilder(driver);
       if (tags) axe.withTags(tags);
       else axe.withRules(rules);
-      const { report, renderedTextLength } = await runAxeOnce(driver, url, () => axe.analyze());
+      const { report, renderedTextLength, hasVisibleNonText } = await runAxeOnce(driver, url, () => axe.analyze());
       saveOutcome([report], save, dir);
-      process.stdout.write(JSON.stringify({ renderedTextLength }));
+      process.stdout.write(JSON.stringify({ renderedTextLength, hasVisibleNonText }));
     } finally {
       await driver.quit();
     }
   } else if (kind === "lighthouse") {
     const LighthouseRunner = require("./node_modules/@lhci/cli/src/collect/node-runner.js");
-    const lhr = await runLighthouseOnce(new LighthouseRunner(), { ...args, url });
-    fs.mkdirSync(".lighthouseci", { recursive: true });
-    fs.writeFileSync(".lighthouseci/lhr-1.json", lhr, { flag: "wx" });
+    const saveReport = (raw) => {
+      fs.mkdirSync(".lighthouseci", { recursive: true });
+      fs.writeFileSync(".lighthouseci/lhr-1.json", raw, { flag: "wx" });
+    };
+    const lhr = await runLighthouseOnce(new LighthouseRunner(), { ...args, url }, saveReport);
+    saveReport(lhr);
   } else {
     throw new CaptureError("Unknown scanner", "ERR_INVALID_CONFIG");
   }
@@ -2662,7 +2696,9 @@ function createDefaultScannerRunner() {
     async runAxe(opts) {
       const result = runProc("axe", opts);
       if (result.exitCode === 0) {
-        result.renderedTextLength = readRenderedTextLength(JSON.parse(result.stdout));
+        const measurement = JSON.parse(result.stdout);
+        result.renderedTextLength = readRenderedTextLength(measurement);
+        result.hasVisibleNonText = measurement.hasVisibleNonText === true;
       }
       return result;
     },
@@ -3165,6 +3201,7 @@ export async function runCapture(opts) {
         let axeStderr = "";
         let axeToolErr = null;
         let renderedTextLength = null;
+        let hasVisibleNonText = false;
         let axeWritten = false;
 
         try {
@@ -3199,6 +3236,7 @@ export async function runCapture(opts) {
           }
           const primaryJson = readRegularFileSafe(axePrimaryScratchAbs).toString("utf8");
           renderedTextLength = readRenderedTextLength(primaryRes);
+          hasVisibleNonText = primaryRes.hasVisibleNonText === true;
 
           let extraJson = null;
           if (plans.length > 1) {
@@ -3224,8 +3262,13 @@ export async function runCapture(opts) {
               );
             }
             extraJson = readRegularFileSafe(axeExtraAbs).toString("utf8");
-            // An empty supplemental pass must also keep this target blocked.
-            renderedTextLength = Math.min(renderedTextLength, readRenderedTextLength(extraRes));
+            // Every scan must see content. Evidence of an icon in one
+            // navigation cannot excuse an empty shell in the other.
+            const extraLength = readRenderedTextLength(extraRes);
+            const bothRendered = (renderedTextLength > 0 || hasVisibleNonText) &&
+              (extraLength > 0 || extraRes.hasVisibleNonText === true);
+            renderedTextLength = Math.min(renderedTextLength, extraLength);
+            hasVisibleNonText = renderedTextLength === 0 && bothRendered;
           }
 
           const mergedAxeJson = parseAndMergeAxeJson(primaryJson, extraJson, urlProbe.actualUrl);
@@ -3317,6 +3360,7 @@ export async function runCapture(opts) {
             readinessCondition: urlReadinessCondition,
             readinessPollOutcome: "ready",
             renderedTextLength,
+            hasVisibleNonText,
             axeScratch: axeWritten ? axeSaveAbs : null,
             lighthouseScratch: lhWritten ? lhSaveAbs : null,
             axeExitCode,
@@ -3361,16 +3405,22 @@ export async function runCapture(opts) {
           logStageFailure("cleanup", `Failed to remove container '${containerName}': ${err.message}`);
         }
       }
-      if (!teardownConfirmed) {
-        throw new CaptureError("Preview teardown unconfirmed; evidence withheld", "ERR_UNCONFIRMED_TEARDOWN");
-      }
-      records = pendingRecords.map(({ axeScratch, lighthouseScratch, ...metadata }) =>
-        recordUrlEvidence({
+      records = pendingRecords.map(({ axeScratch, lighthouseScratch, ...metadata }) => {
+        if (!teardownConfirmed) {
+          // The evaluator still needs the failed run's identity and per-URL
+          // diagnostics. Never read, copy or digest these scratch reports.
+          return recordUrlEvidence({
+            ...metadata,
+            toolError: true,
+            toolErrorReason: [metadata.toolErrorReason, "Preview teardown unconfirmed. Raw reports withheld."].filter(Boolean).join(" "),
+          });
+        }
+        return recordUrlEvidence({
           ...metadata,
           rawAxeReportBytes: axeScratch ? readRegularFileSafe(axeScratch) : null,
           rawLighthouseReportBytes: lighthouseScratch ? readRegularFileSafe(lighthouseScratch) : null,
-        }),
-      );
+        });
+      });
     } finally {
       if (tempWorkspaceCopy) {
         fs.rmSync(tempWorkspaceCopy, { recursive: true, force: true });
@@ -3381,8 +3431,8 @@ export async function runCapture(opts) {
     }
   }
 
-  // Compute raw report SHA-256 digests and write manifest.json AFTER container removal
-  onEvent("digest.finalizing");
+  // Only a diagnostic log and a failed manifest can be hashed without teardown.
+  onEvent(teardownConfirmed ? "digest.finalizing" : "diagnostics.finalizing");
   const finalized = finalizeEvidenceManifest({
     evidenceRoot: safeEvidenceRoot,
     workspaceDir,
