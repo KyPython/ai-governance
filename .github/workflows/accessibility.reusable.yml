@@ -28,10 +28,10 @@ env:
     69969a19d03edbb7331013c45b395b9e190c96f105e7c7c73262d4c3c0a42647  scripts/accessibility/classify.js
     13ebe760dba1378ef7c9191e86526e13a4d56bf56bf2e445fbc836092971c620  scripts/accessibility/url-validate.js
     baba1e4c7457c8f89ee7f70c3a09a9e401e9d0f5e97658152bd9b4323f247154  scripts/accessibility/waivers.js
-    b930ad6b80523d01889bdecaf70d2d4063f03b5e58de3377d99c1b613df73025  scripts/accessibility/capture.js
+    e94f6354f2967ea03ebb7e82795222e4ab780c561e5df22a93108dc10d92ccb5  scripts/accessibility/capture.js
     8470e558e7e2b31ce5578ff100437e0ba2c82227ff03f024226a399b8892ab1b  scripts/accessibility/evidence.js
     fdeb7e00dbbdb2f6fde53a68846ff12b8d894be9fa75290d9903b54daf3d4cc1  scripts/accessibility/summary.js
-    ca273e9af337aba25b5f3bc71c57cef27096d300f781c55ad2a27ef0a6ac798f  scripts/accessibility/evaluator.js
+    ef6cbfe23c955d8c6d160960c16cfd74d6c9770d0e2a886bba49d718528288ad  scripts/accessibility/evaluator.js
     87bcaf8cb200a93504bea850facf0a81e99b7bbe5f4498d6b2b6210577d28e50  scripts/accessibility/pin-integrity.js
     8c8e87a5e94a44f6bb4f0dbe3369e7168882c7b9d09a71eff552c9953af4206e  scripts/accessibility/package.json
     02e6ce1f138823ff913f1ab2241b5e063a97add3257dc96d7a6e75fed0875c24  scripts/accessibility/package-lock.json

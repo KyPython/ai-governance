@@ -356,6 +356,7 @@ function buildCapturedEvidenceFixture(t, {
         u.rawLighthouseReportBytes !== undefined
           ? u.rawLighthouseReportBytes
           : JSON.stringify({
+              finalDisplayedUrl: u.actualUrl ?? u.declaredUrl,
               categories: { accessibility: { score: u.lighthouseScore ?? 0.98 } },
               ...(u.lighthouseRuntimeError ? { runtimeError: u.lighthouseRuntimeError } : {}),
             }),
@@ -574,6 +575,44 @@ describe("A11Y-10.3 / A11Y-10.4 / A11Y-2.1 / A11Y-2.2 / A11Y-2.3: per-URL custod
     assert.equal(symRes.passed, false);
     assert.equal(symRes.corruptEvidence, true);
     assert.equal(symRes.failureCode, VERIFY_ERROR_CODES.E_SYMLINK_ESCAPE);
+  });
+
+  it("A11Y-10.3: digest-verified reports must identify the post-redirect page", async (t) => {
+    const declaredUrl = "http://localhost:4173/start";
+    const actualUrl = "http://127.0.0.1:45123/end?q=1#section";
+    const other = "http://127.0.0.1:45123/other?private=do-not-print";
+    const axe = { url: actualUrl, violations: [] };
+    const lighthouse = { categories: { accessibility: { score: 1 } } };
+    for (const [name, fields, valid = false] of [
+      ["matching runs and legacy finalUrl", {
+        rawAxeReportBytes: JSON.stringify([axe, axe]),
+        rawLighthouseReportBytes: JSON.stringify({ ...lighthouse, finalUrl: actualUrl }),
+      }, true],
+      ["missing recorded destination", { extraRecordFields: { actualUrl: null } }],
+      ["missing axe URL", { rawAxeReportBytes: JSON.stringify({ violations: [] }) }],
+      ["different supplemental run", { rawAxeReportBytes: JSON.stringify([axe, { ...axe, url: other }]) }],
+      ["axe scan of the declared URL before redirect", { rawAxeReportBytes: JSON.stringify({ ...axe, url: declaredUrl }) }],
+      ["finding cannot change its waiver URL", { violations: [{ id: "region", impact: "minor", url: other }] }],
+      ["finding cannot override actualUrl", { violations: [{ id: "region", impact: "minor", actualUrl: other }] }],
+      ["missing final page", { rawLighthouseReportBytes: JSON.stringify({ ...lighthouse, requestedUrl: actualUrl }) }],
+      ["different final page", { rawLighthouseReportBytes: JSON.stringify({ ...lighthouse, finalUrl: other }) }],
+      ["displayed URL takes precedence", {
+        rawLighthouseReportBytes: JSON.stringify({ ...lighthouse, finalDisplayedUrl: other, finalUrl: actualUrl }),
+      }],
+    ]) {
+      await t.test(name, async (child) => {
+        const fx = buildCapturedEvidenceFixture(child, { urls: [{ declaredUrl, actualUrl, ...fields }] });
+        const result = await evaluateEvidence({
+          evidenceDir: fx.evidenceDir, uploadSucceeded: true, artifactId: "90001",
+          expectedManifestSha256: fx.manifestSha256, expectedRunId: fx.runId,
+          expectedAttempt: fx.attempt, expectedHeadSha: fx.commitSha, expectedUrls: [declaredUrl],
+        });
+        assert.equal(result.passed, valid);
+        assert.equal(result.corruptEvidence, !valid);
+        if (!valid) assert.equal(result.failureCode, VERIFY_ERROR_CODES.E_CORRUPT_REPORT);
+        assert.doesNotMatch(result.summaryMarkdown, /do-not-print/);
+      });
+    }
   });
 
   it("A11Y-10.3: fails closed on HTTP >= 400, empty rendered app, toolError, non-zero exit codes, corrupt axe JSON, Lighthouse runtimeError, and missing/null/invalid Lighthouse scores without 0 coercion", async (t) => {
