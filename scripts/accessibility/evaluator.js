@@ -943,6 +943,16 @@ function validateParsedLighthouseReport(parsedLhr, record) {
     };
   }
 
+  const finalUrl = parsedLhr.finalDisplayedUrl ?? parsedLhr.finalUrl;
+  if (typeof finalUrl !== "string" || finalUrl !== record.actualUrl) {
+    return {
+      ok: false,
+      code: VERIFY_ERROR_CODES.E_CORRUPT_REPORT,
+      error: "Lighthouse final URL is missing or differs from the recorded page",
+      runtimeError: null,
+      score: null,
+    };
+  }
   return { ok: true, code: null, error: null, runtimeError: null, score };
 }
 
@@ -950,9 +960,10 @@ function validateParsedLighthouseReport(parsedLhr, record) {
  * Validate and flatten raw `@axe-core/cli` JSON (object or non-empty array of runs).
  *
  * @param {unknown} parsedAxe
+ * @param {unknown} actualUrl Post-redirect URL from the verified manifest.
  * @returns {{ ok: boolean, code: string | null, error: string | null, violations: unknown[] }}
  */
-function validateParsedAxeReport(parsedAxe) {
+function validateParsedAxeReport(parsedAxe, actualUrl) {
   let runs;
   if (Array.isArray(parsedAxe)) {
     if (parsedAxe.length === 0) {
@@ -1013,26 +1024,27 @@ function validateParsedAxeReport(parsedAxe) {
       };
     }
 
-    let runUrl;
-    if (Object.hasOwn(run, "url") && run.url !== undefined && run.url !== null) {
-      try {
-        runUrl = normalizeTargetUrl(run.url);
-      } catch (err) {
-        return {
-          ok: false,
-          code: VERIFY_ERROR_CODES.E_CORRUPT_REPORT,
-          error: `Raw axe report run[${i}] contains invalid/non-local url: ${err instanceof Error ? err.message : String(err)}`,
-          violations: [],
-        };
-      }
+    // The record's URL is already checked for locality. Match it exactly,
+    // including query and fragment, before considering any waiver.
+    if (typeof run.url !== "string" || run.url !== actualUrl) {
+      return {
+        ok: false,
+        code: VERIFY_ERROR_CODES.E_CORRUPT_REPORT,
+        error: `Raw axe report run[${i}] URL is missing or differs from the recorded page`,
+        violations: [],
+      };
     }
 
     for (const v of run.violations) {
-      if (isPlainObject(v) && runUrl && !Object.hasOwn(v, "url") && !Object.hasOwn(v, "actualUrl")) {
-        violations.push({ ...v, url: runUrl });
-      } else {
-        violations.push(v);
+      if (isPlainObject(v) && ["url", "actualUrl"].some((key) => Object.hasOwn(v, key) && v[key] !== actualUrl)) {
+        return {
+          ok: false,
+          code: VERIFY_ERROR_CODES.E_CORRUPT_REPORT,
+          error: `Raw axe report run[${i}] contains a finding for another page`,
+          violations: [],
+        };
       }
+      violations.push(isPlainObject(v) ? { ...v, url: actualUrl } : v);
     }
   }
 
@@ -1279,7 +1291,7 @@ function evaluateSingleRecord({ evidenceDir, rec, normDeclared, pathOpts, pushFa
       addEntryFailure(axeFile.code, axeFile.error);
       axeErrorMsg = axeFile.error;
     } else {
-      const axeValidated = validateParsedAxeReport(axeFile.parsed);
+      const axeValidated = validateParsedAxeReport(axeFile.parsed, rec.actualUrl);
       if (!axeValidated.ok) {
         addEntryFailure(axeValidated.code, `${normDeclared}: ${axeValidated.error}`);
         axeErrorMsg = axeValidated.error;
