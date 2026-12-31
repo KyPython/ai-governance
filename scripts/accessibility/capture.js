@@ -2468,6 +2468,7 @@ export async function waitForReadiness({
 /**
  * Default Docker CLI container runner using `execFileSync` with discrete argv arrays (`shell: false`).
  *
+ * @param {typeof execFileSync} [runCommand]
  * @returns {{
  *   start: (dockerArgs: string[]) => Promise<{ containerId: string }>,
  *   inspect: (containerName: string) => Promise<{ running: boolean, exitCode: number | null }>,
@@ -2475,21 +2476,22 @@ export async function waitForReadiness({
  *   remove: (containerName: string) => Promise<void>
  * }}
  */
-function createDefaultContainerRunner() {
+export function createDefaultContainerRunner(runCommand = execFileSync) {
+  // The workflow's predictable container name can collide with a prior run.
+  // On a lost launch response, only this label identifies our own preview.
+  const owner = crypto.randomUUID();
+  const options = { encoding: "utf8", shell: false, stdio: ["ignore", "pipe", "pipe"] };
   return {
     async start(dockerArgs) {
-      const stdout = execFileSync("docker", dockerArgs, {
-        encoding: "utf8",
-        shell: false,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      const args = [dockerArgs[0], "--label", `a11y.capture=${owner}`, ...dockerArgs.slice(1)];
+      const stdout = runCommand("docker", args, options);
       return { containerId: stdout.trim() };
     },
     async inspect(containerName) {
-      const out = execFileSync(
+      const out = runCommand(
         "docker",
         ["inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}", containerName],
-        { encoding: "utf8", shell: false, stdio: ["ignore", "pipe", "pipe"] },
+        options,
       ).trim();
       const [runningRaw, exitRaw] = out.split(/\s+/);
       const exitCode = /^\d+$/.test(exitRaw || "") ? Number(exitRaw) : null;
@@ -2497,21 +2499,20 @@ function createDefaultContainerRunner() {
     },
     async logs(containerName) {
       try {
-        return execFileSync("docker", ["logs", "--tail", "200", containerName], {
-          encoding: "utf8",
-          shell: false,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
+        return runCommand("docker", ["logs", "--tail", "200", containerName], options);
       } catch {
         return "";
       }
     },
     async remove(containerName) {
-      execFileSync("docker", ["rm", "-f", containerName], {
-        encoding: "utf8",
-        shell: false,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      const format = '{{.Id}} {{index .Config.Labels "a11y.capture"}}';
+      const identity = runCommand("docker", ["inspect", "--type=container", "--format", format, containerName], options).trim();
+      const [id] = identity.split(" ");
+      if (!/^[a-f0-9]{64}$/.test(id) || identity !== `${id} ${owner}`) {
+        throw new CaptureError("Cannot confirm preview container ownership", "ERR_CONTAINER_OWNERSHIP");
+      }
+      // Remove by immutable ID so a replacement under the same name is safe.
+      runCommand("docker", ["rm", "-f", id], options);
     },
   };
 }
@@ -2895,7 +2896,6 @@ export async function runCapture(opts) {
   let verifiedBrowser = null;
   let verifiedDriver = null;
   let hostPort = null;
-  let containerStarted = false;
   let teardownConfirmed = true;
   let tempWorkspaceCopy = null;
   let deterministicPins = null;
@@ -3049,7 +3049,6 @@ export async function runCapture(opts) {
         containerPort,
         workspaceDir: mountWorkspace,
       });
-      containerStarted = true;
       onEvent("container.started", { containerName, hostPort });
     } catch (err) {
       logStageFailure("container", `Failed to start preview container: ${err.message}`);
@@ -3396,7 +3395,7 @@ export async function runCapture(opts) {
     // The workflow always uploads the evidence directory. Keep raw reports
     // outside it until Docker confirms teardown, even if the scan succeeded.
     try {
-      if (containerStarted) {
+      if (!teardownConfirmed) {
         try {
           await containerRunner.remove(containerName);
           teardownConfirmed = true;
@@ -3422,11 +3421,16 @@ export async function runCapture(opts) {
         });
       });
     } finally {
-      if (tempWorkspaceCopy) {
-        fs.rmSync(tempWorkspaceCopy, { recursive: true, force: true });
-      }
-      for (const d of scratchDirs) {
-        fs.rmSync(d, { recursive: true, force: true });
+      // A PR build can leave unreadable paths in the copy. Record the error
+      // without exposing those paths or losing other cleanups and outputs.
+      for (const dir of [tempWorkspaceCopy, ...scratchDirs]) {
+        if (!dir) continue;
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch (err) {
+          const kind = dir === tempWorkspaceCopy ? "workspace copy" : "scanner directory";
+          logStageFailure("cleanup", `Failed to remove ${kind} (${err?.code ?? "unknown error"})`);
+        }
       }
     }
   }
