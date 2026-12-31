@@ -12,6 +12,7 @@ import {
   CaptureError,
   allocateLoopbackPort,
   buildContainerRunArgs,
+  createDefaultContainerRunner,
   runCapture,
   sanitizeContainerEnv,
   validateContainerMount,
@@ -29,6 +30,40 @@ function makeTempDir(t, prefix = "a11y-isolation-") {
 }
 
 // --- Slice 4: Pre-allocated loopback port & hardened container invocation (A11Y-1.8) ---
+
+test("A11Y-1.8: interrupted Docker startup removes only the container owned by this invocation", async () => {
+  const name = "a11y-preview-60005-1";
+  const id = "c".repeat(64);
+  const labels = new Set();
+  for (const sameOwner of [true, false]) {
+    let owner;
+    const removals = [];
+    const runner = createDefaultContainerRunner((command, args, options) => {
+      assert.equal(command, "docker");
+      assert.equal(options.shell, false);
+      if (args[0] === "run") {
+        const index = args.indexOf("--label");
+        assert.ok(index > 0 && index < args.indexOf("node:22"));
+        const label = args[index + 1];
+        assert.match(label, /^a11y\.capture=[0-9a-f-]{36}$/);
+        labels.add(label);
+        owner = label.split("=")[1];
+        throw new Error("launch interrupted");
+      }
+      if (args[0] === "inspect") {
+        assert.equal(args.at(-1), name);
+        assert.match(args[args.indexOf("--format") + 1], /\.Id.*\.Config\.Labels.*a11y\.capture/);
+        return `${id} ${sameOwner ? owner : "different-owner"}\n`;
+      }
+      removals.push(args);
+    });
+    await assert.rejects(runner.start(["run", "-d", "--name", name, "node:22"]), /launch interrupted/);
+    if (sameOwner) await runner.remove(name);
+    else await assert.rejects(runner.remove(name), /ownership/);
+    assert.deepEqual(removals, sameOwner ? [["rm", "-f", id]] : []);
+  }
+  assert.equal(labels.size, 2);
+});
 
 test("A11Y-1.5: readiness cannot accept a late response or give each redirect a fresh deadline", async () => {
   let now = 0;
@@ -678,6 +713,7 @@ test("A11Y-1.5 / A11Y-1.7 / A11Y-1.8: tampered driver binary aborts BEFORE conta
 
   await t.test("ambiguous launch failure emits a failed diagnostic manifest without reports", async () => {
     const evidenceRoot = path.join(root, "launch-failed");
+    const removals = [];
     const result = await runCapture({
       ...cleanOptions,
       evidenceRoot,
@@ -685,11 +721,64 @@ test("A11Y-1.5 / A11Y-1.7 / A11Y-1.8: tampered driver binary aborts BEFORE conta
       containerRunner: {
         ...cleanOptions.containerRunner,
         async start() { throw new Error("Docker lost connection during launch"); },
+        async remove(name) {
+          removals.push(name);
+          throw new Error("Removal could not be confirmed");
+        },
       },
     });
     checkFailureOutputs(result, "60005");
+    assert.deepEqual(removals, ["a11y-preview-60005-1"]);
     assert.deepEqual(result.manifest.records, []);
-    assert.match(fs.readFileSync(path.join(evidenceRoot, "stage-errors.log"), "utf8"), /lost connection/);
+    const log = fs.readFileSync(result.stageErrorsLogPath, "utf8");
+    assert.match(log, /lost connection/);
+    assert.match(log, /cleanup.*Removal could not be confirmed/);
+  });
+
+  await t.test("a workspace cleanup error preserves the failed manifest and still cleans scanner directories", async (child) => {
+    const scratch = [];
+    let copy;
+    const remove = fs.rmSync;
+    child.after(() => {
+      for (const dir of [copy, ...scratch]) {
+        if (dir && path.dirname(dir) === path.resolve(os.tmpdir()) && /^a11y-(ws|scan)-[\w-]{6}$/.test(path.basename(dir))) {
+          remove(dir, { recursive: true, force: true });
+        }
+      }
+    });
+    child.mock.method(fs, "rmSync", (dir, opts) => {
+      if (dir === copy) throw Object.assign(new Error("locked directory"), { code: "EACCES" });
+      return remove(dir, opts);
+    });
+    const result = await runCapture({
+      ...cleanOptions,
+      evidenceRoot: path.join(root, "cleanup-failed"),
+      runId: "60006",
+      copyWorkspace: true,
+      containerRunner: {
+        ...cleanOptions.containerRunner,
+        async start(args, meta) {
+          copy = meta.workspaceDir;
+          return { containerId: "cid-60006" };
+        },
+        async remove() {},
+      },
+      scannerRunner: {
+        ...cleanOptions.scannerRunner,
+        async runLighthouse(opts) {
+          scratch.push(opts.cwd);
+          return cleanOptions.scannerRunner.runLighthouse(opts);
+        },
+      },
+    });
+    assert.notEqual(copy, workspaceDir);
+    assert.equal(scratch.length, 1);
+    assert.equal(fs.existsSync(scratch[0]), false);
+    assert.equal(result.ok, false);
+    assert.equal(result.manifest.status, "failed");
+    assert.equal(result.manifestSha256, sha256File(result.manifestPath));
+    assert.match(fs.readFileSync(result.stageErrorsLogPath, "utf8"), /cleanup.*workspace.*EACCES/i);
+    assert.ok(result.manifest.records[0].rawAxeReportSha256);
   });
 
   // Off-origin redirect during scan probe must reject BEFORE invoking scanners and still clean up container
